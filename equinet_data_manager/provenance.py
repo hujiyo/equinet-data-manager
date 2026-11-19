@@ -39,7 +39,7 @@ from typing import Dict, List, Optional
 from .contract import DEFAULT_DB
 
 __all__ = [
-    'SCHEMA_SQL', 'KEY_INGEST', 'KEY_ADJUST', 'KEY_FEATURES', 'KEY_ISSUES',
+    'SCHEMA_SQL', 'KEY_INGEST', 'KEY_INDEX', 'KEY_ADJUST', 'KEY_FEATURES', 'KEY_ISSUES',
     'KEY_POOL_PIT', 'DEPENDENCIES',
     'ensure_schema', 'record', 'read_all', 'source_max_date',
     'staleness_report', 'assert_fresh',
@@ -47,6 +47,7 @@ __all__ = [
 
 # ---- 规范化的 key。不要在各处手写字符串，否则又是「多处各自表达」。----
 KEY_INGEST = 'stock_daily.ingest'        # 行情增量更新
+KEY_INDEX = 'index_daily.ingest'         # 大盘指数更新
 KEY_ADJUST = 'stock_daily.adjust'        # 后复权因子物化
 KEY_FEATURES = 'stock_daily.features'    # 9 个衍生特征计算
 KEY_STATUS = 'stock_status'              # 逐日 tradestatus / isST
@@ -58,6 +59,7 @@ KEY_POOL_PIT = 'pool_membership'         # PIT 股票池
 # 「顺序很重要」的文字叮嘱，现在是可断言的依赖表。
 DEPENDENCIES: Dict[str, List[str]] = {
     KEY_INGEST: [],
+    KEY_INDEX: [],
     KEY_STATUS: [KEY_INGEST],
     KEY_ADJUST: [KEY_INGEST],
     KEY_FEATURES: [KEY_INGEST, KEY_ADJUST],

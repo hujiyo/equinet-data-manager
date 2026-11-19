@@ -31,7 +31,8 @@ def print_header():
     print(" 7. 采集逐日状态  (tradestatus/isST，PIT 池的前置)")
     print(" 8. 生成 PIT 池   (逐日市值 + 逐日非ST)")
     print(" 9. 系统自检      (不变量断言)")
-    print("10. 退出")
+    print("10. 更新大盘指数  (index_daily：上证/深证/沪深300 等)")
+    print("11. 退出")
     print("=" * 56)
 
 
@@ -164,6 +165,12 @@ def handle_status(db: DatabaseManager):
     if stats['date_range'][0]:
         print(f"日期范围:   {stats['date_range'][0]} ~ {stats['date_range'][1]}")
 
+    names = db.get_index_names()
+    print(f"大盘指数:   {stats['index_count']} 只 / {stats['index_rows']:,} 条")
+    if stats['index_date_range'][0]:
+        print(f"指数范围:   {stats['index_date_range'][0]} ~ {stats['index_date_range'][1]}"
+              f"（{'、'.join(names.values()) if names else '未登记名称'}）")
+
 
 def handle_backup(db: DatabaseManager):
     """备份数据库"""
@@ -261,6 +268,26 @@ def handle_pit_pool(db: DatabaseManager):
     _run_with_argv(pit_pool, argv)
 
 
+def handle_index_update(db: DatabaseManager):
+    """更新大盘指数行情"""
+    print("\n--- 更新大盘指数 ---")
+    from .index_data import INDEX_REGISTRY
+    print("默认清单: " + '、'.join(f'{c}({n})' for c, n in INDEX_REGISTRY))
+    print("指数表与个股表分开：代码带 sh./sz. 前缀，字段含前收与涨跌幅。")
+
+    codes = input("指定指数代码 (留空=默认清单，空格分隔): ").strip()
+    full = input("全量重拉（忽略库内进度）？(y/N): ").strip().lower() == 'y'
+
+    argv = ['index_data', '--db', db.db_path]
+    if codes:
+        argv += ['--codes'] + codes.split()
+    if full:
+        argv.append('--full')
+
+    from . import index_data
+    _run_with_argv(index_data, argv)
+
+
 def main():
     """主交互循环"""
     db = DatabaseManager()
@@ -268,7 +295,7 @@ def main():
     try:
         while True:
             print_header()
-            choice = input("请选择 [0-10]: ").strip()
+            choice = input("请选择 [0-11]: ").strip()
 
             if choice == '0':
                 handle_sql(db)
@@ -291,6 +318,8 @@ def main():
             elif choice == '9':
                 handle_selfcheck(db)
             elif choice == '10':
+                handle_index_update(db)
+            elif choice == '11':
                 print("退出")
                 break
             else:

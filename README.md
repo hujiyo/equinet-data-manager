@@ -33,6 +33,7 @@ equinet-data-manager/
 │   ├── settings.py            # 数据源选择
 │   ├── database.py            # 库操作与写入门禁
 │   ├── update.py              # 增量/全量/训练池更新
+│   ├── index_data.py          # 大盘指数行情（index_daily / index_meta）
 │   ├── check.py               # 联网质检与修复
 │   ├── quality.py             # 门禁规则与离线扫描
 │   ├── audit.py               # 离线质量审计 → data_issues
@@ -53,6 +54,7 @@ equinet-data-manager/
 pip install -r requirements.txt      # 或 pip install -e . （把 [fetch] 一起装上）
 
 python -m equinet_data_manager            # 交互式菜单（更新 / 筛选 / 质检 / 审计 / PIT / 自检）
+python -m equinet_data_manager.index_data # 大盘指数（增量补齐；--full 全量重拉）
 python -m equinet_data_manager.audit --write --pool pit
 python -m equinet_data_manager.selfcheck --fast
 ```
@@ -62,6 +64,8 @@ python -m equinet_data_manager.selfcheck --fast
 ## 数据模型
 
 - `stock_daily`：日行情（OHLCV、成交额、换手率、vwap、9 个衍生特征、后复权列、复权因子）
+- `index_daily`：大盘指数日行情（开高低收、前收、成交量、成交额、涨跌幅）
+- `index_meta`：指数代码 ↔ 名称
 - `stock_pool`：今日口径的股票池（`all` / `selected`）
 - `pool_membership`：PIT 池的逐日区间（当前生效池）
 - `stock_status`：逐日交易状态与 ST 标记
@@ -70,8 +74,25 @@ python -m equinet_data_manager.selfcheck --fast
 - `adjust_factor`：除权事件级复权因子
 - `stock_metadata` / `schema_info`
 
-写入路径只有一条：`DatabaseManager.upsert_daily_data`，所有落库都过写入门禁
-（`quality.gate_dataframe`），结构性非法的行直接拒绝入库。
+个股行情的写入路径只有一条：`DatabaseManager.upsert_daily_data`，所有落库都过写入门禁
+（`quality.gate_dataframe`），结构性非法的行直接拒绝入库。指数走 `upsert_index_data`，
+门禁收口同样在 `DatabaseManager` 里（规则集是 `quality.INDEX_HARD_RULES`）。
+
+### 大盘指数
+
+`index_daily` 的代码带交易所前缀（`sh.000001` 上证指数、`sz.399001` 深证成指），
+不用裸 6 位码 —— 个股表的 `000001` 是平安银行，裸码混用必然撞车。列也刻意与个股表
+不同：没有换手率 / vwap / 复权，多了前收 `preclose` 与 `pct_chg`（涨跌幅，百分数）。
+
+- 只从 baostock 取，与个股源 `settings.DATA_SOURCE` 解耦；默认清单 9 只宽基
+  （上证指数、上证50、沪深300、中证500、中证1000、深证成指、深证100、中小100、创业板指），
+  `--codes` 可加任意 baostock 指数。baostock 没有科创板指数（科创50 查不到历史）。
+- 默认起点 2010-01-01（与个股库对齐），`--start` 可追更早。
+- 写入门禁用 `quality.INDEX_HARD_RULES`：只查「非有限数 + 点位自洽」，
+  点位自洽带 2e-4 相对容差（指数是聚合后舍入，末位级矛盾不算错，见 `INDEX_OHLC_TOL`）；
+  个股的停牌 / vwap / 零成交规则不适用于指数。
+- 已知源端缺口：中证1000 缺 2011 全年 243 个交易日。指数更新登记
+  `index_daily.ingest` 血缘，个股更新后没跟着更新指数会在自检里显示过期。
 
 ## 与 EquiNet 的契约
 
@@ -79,3 +100,5 @@ python -m equinet_data_manager.selfcheck --fast
 - 训练启动前调用 `equinet_data_manager.selfcheck.prerequisites()`，校验审计范围=训练池、
   派生状态未过期、契约列在库里真实存在；`STRICT_SELFCHECK=True` 时有 error 直接中止训练。
 - 训练侧对库**只读**，写入只发生在本仓库。
+- `index_daily` / `index_meta` 对下游是公开只读数据：任何项目要大盘基准直接查这两张表，
+  取数代码不必再各自维护指数抓取。

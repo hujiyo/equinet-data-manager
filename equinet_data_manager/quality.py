@@ -348,6 +348,44 @@ HARD_RULES = (
                        f"close={df['close'].values[i]}"),
 )
 
+# 指数 OHLC 容差。指数的点位是「成分股加权聚合之后再四舍五入」的产物，源端 OHLC
+# 之间会出现末位级的互相矛盾。实测（2010-2026 全量，9 只宽基）：21 行不自洽，
+# 最大相对偏差 7.48e-5（中证1000，绝对 0.64 点），其余都在 1e-6 量级。
+# 沿用个股的零容差会把这 21 行当非法行丢掉 —— 在一条指数序列里留下 21 个空洞，
+# 比一个末位级的矛盾严重得多。真实错误（高低互换、量纲错位）至少是 1% 量级，
+# 所以取 2e-4：是实测最大值的 2.7 倍，又不到真实错误的 1/50。
+INDEX_OHLC_TOL = 2e-4
+
+
+def check_index_ohlc_consistency(df: pd.DataFrame) -> np.ndarray:
+    """指数 OHLC 自洽（带末位容差，见 INDEX_OHLC_TOL）"""
+    o, h, l, c = df['open'].values, df['high'].values, df['low'].values, df['close'].values
+    dev = np.maximum.reduce([
+        np.where(h < l, l - h, 0.0),
+        np.where(c > h, c - h, 0.0),
+        np.where(c < l, l - c, 0.0),
+        np.where(o > h, o - h, 0.0),
+        np.where(o < l, l - o, 0.0),
+    ])
+    return dev > np.abs(c) * INDEX_OHLC_TOL
+
+
+# 指数行情的硬规则：只有「点位自洽 + 非有限数」这两条，原因是：指数没有
+# 换手率/vwap 列（vwap 规则无从谈起）、指数不存在停牌快照（零成交规则会误伤）。
+# 点位自洽用带容差的版本（见 INDEX_OHLC_TOL），个股仍用零容差 —— 个股 OHLC 只保留
+# 两位小数，末位矛盾在那里是真实信号，在指数这里只是聚合后的舍入残差。
+INDEX_HARD_RULES = (
+    Rule('nonfinite_value',
+         lambda df, code: ~np.isfinite(np.asarray(
+             df[['open', 'high', 'low', 'close', 'volume', 'amount']],
+             dtype=np.float64)).all(axis=1),
+         lambda df, i: 'OHLC/量额存在非有限数'),
+    Rule('ohlc_inconsistent',
+         lambda df, code: check_index_ohlc_consistency(df), _fmt_ohlc),
+    Rule('nonpositive_price', lambda df, code: check_positive_prices(df), _fmt_ohlc),
+)
+
+
 # 软规则：可能是真实数据（除权、复牌、量纲差异、数据源特性），只记录、不下发删除。
 SOFT_RULES = (
     Rule('resume_gap', lambda df, code: find_resume_gaps(df),
@@ -393,10 +431,10 @@ def scan_stock(df: pd.DataFrame, stock_code: str) -> List[Issue]:
     return issues
 
 
-def gate_dataframe(df: pd.DataFrame, stock_code: str) -> tuple:
+def gate_dataframe(df: pd.DataFrame, stock_code: str, rules=HARD_RULES) -> tuple:
     """写入门禁：在入库前剔除「结构性不可能」的行
 
-    应用 `HARD_RULES`（与审计同一份清单，口径不可能分叉）。
+    应用 `rules`（默认 `HARD_RULES`，与审计同一份清单，口径不可能分叉）。
     `SOFT_RULES` 不在此处删除 —— 它们可能是真实数据，交给审计记录后由人工决策。
 
     Returns:
@@ -406,7 +444,7 @@ def gate_dataframe(df: pd.DataFrame, stock_code: str) -> tuple:
         return df, []
 
     dates = df['date'].values
-    masks = [(rule, rule.detect(df, stock_code)) for rule in HARD_RULES]
+    masks = [(rule, rule.detect(df, stock_code)) for rule in rules]
     hard = np.zeros(len(df), dtype=bool)
     for _, m in masks:
         hard |= m
@@ -424,4 +462,9 @@ def gate_dataframe(df: pd.DataFrame, stock_code: str) -> tuple:
         ))
 
     return df.loc[~hard].reset_index(drop=True), dropped
+
+
+def gate_index_dataframe(df: pd.DataFrame, index_code: str) -> tuple:
+    """指数行情写入门禁（规则集见 `INDEX_HARD_RULES`）。"""
+    return gate_dataframe(df, index_code, rules=INDEX_HARD_RULES)
 

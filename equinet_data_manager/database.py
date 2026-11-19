@@ -59,6 +59,33 @@ class DatabaseManager:
 
     CREATE INDEX IF NOT EXISTS idx_daily_date ON stock_daily (date);
 
+    -- 大盘指数行情。index_code 用带交易所前缀的形式（'sh.000001' / 'sz.399001'）：
+    -- 个股表是裸 6 位码，'sh.000001'=上证指数 与 '000001'=平安银行 只差前缀，
+    -- 裸码混用必然撞车，所以在主键层面就分开。
+    CREATE TABLE IF NOT EXISTS index_daily (
+        index_code  TEXT    NOT NULL,
+        date        INTEGER NOT NULL,
+        open        REAL,
+        high        REAL,
+        low         REAL,
+        close       REAL    NOT NULL,
+        preclose    REAL,
+        volume      REAL    DEFAULT 0.0,
+        amount      REAL    DEFAULT 0.0,
+        pct_chg     REAL,
+        updated_at  TEXT    DEFAULT (datetime('now')),
+        PRIMARY KEY (index_code, date)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_index_daily_date ON index_daily (date);
+
+    -- 指数的代码↔名称对应。名称来自数据源，不手写常量表。
+    CREATE TABLE IF NOT EXISTS index_meta (
+        index_code  TEXT PRIMARY KEY,
+        index_name  TEXT NOT NULL,
+        updated_at  TEXT DEFAULT (datetime('now'))
+    );
+
     CREATE TABLE IF NOT EXISTS stock_pool (
         stock_code  TEXT    NOT NULL,
         pool_type   TEXT    NOT NULL,
@@ -409,6 +436,110 @@ class DatabaseManager:
         )
         return [row[0] for row in cursor.fetchall()]
 
+    # ==================== 大盘指数行情 ====================
+    #
+    # 与个股行情分成两张表，理由有两条：
+    # 1. 代码空间不同：个股裸 6 位码，指数用 'sh.000001' 这类带前缀码（见 SCHEMA_SQL 注释）。
+    # 2. 列不同：指数没有换手率 / vwap / 复权，有前收和涨跌幅。硬塞进 stock_daily
+    #    会让个股的所有派生规则（特征、复权、池、审计）多一层「这行其实不是股票」的判断。
+
+    INDEX_COLUMNS = ('open', 'high', 'low', 'close', 'preclose',
+                     'volume', 'amount', 'pct_chg')
+
+    def _apply_index_gate(self, index_code: str, df: pd.DataFrame, verbose: bool = True):
+        """指数行的写入门禁。规则与个股共用「点位自洽 / 非有限数」这一组
+        （`quality.INDEX_HARD_RULES`），不套个股的停牌与 vwap 规则。"""
+        if not self.gate_enabled or df is None or len(df) == 0:
+            return df
+        from .quality import gate_index_dataframe
+        clean, dropped = gate_index_dataframe(df, index_code)
+        if dropped:
+            self.gate_stats['rejected'] += len(dropped)
+            self.gate_stats['stocks_hit'] += 1
+            if verbose:
+                sample = ', '.join(f"{i.date}({i.issue_type})" for i in dropped[:3])
+                more = f' 等{len(dropped)}条' if len(dropped) > 3 else ''
+                print(f'  [门禁] {index_code} 剔除 {len(dropped)} 行非法指数行情: {sample}{more}')
+        return clean
+
+    def upsert_index_data(self, index_code: str, df: pd.DataFrame,
+                          auto_commit: bool = True) -> int:
+        """指数行情写入（UPSERT）。df 需含 date + `INDEX_COLUMNS`。"""
+        df = self._apply_index_gate(index_code, df)
+        if df is None or len(df) == 0:
+            if auto_commit:
+                self._conn.commit()
+            return 0
+
+        n = len(df)
+        dates = pd.to_numeric(df['date'], errors='coerce').astype(np.int64).tolist()
+        col_data = {}
+        for c in self.INDEX_COLUMNS:
+            arr = df[c].values.astype(np.float64)
+            obj_arr = arr.astype(object)
+            obj_arr[np.isnan(arr)] = None
+            col_data[c] = obj_arr.tolist()
+
+        records = list(zip([index_code] * n, dates,
+                           *[col_data[c] for c in self.INDEX_COLUMNS]))
+        update_set = ', '.join(f"{c}=excluded.{c}" for c in self.INDEX_COLUMNS)
+        self._conn.executemany(
+            f"INSERT INTO index_daily (index_code, date, {', '.join(self.INDEX_COLUMNS)}) "
+            f"VALUES (?, ?, {', '.join(['?'] * len(self.INDEX_COLUMNS))}) "
+            f"ON CONFLICT(index_code, date) DO UPDATE SET {update_set}",
+            records
+        )
+        if auto_commit:
+            self._conn.commit()
+        return n
+
+    def upsert_index_meta(self, index_code: str, index_name: str):
+        """登记指数名称（代码↔名称，供下游项目识别）"""
+        self._conn.execute(
+            "INSERT INTO index_meta (index_code, index_name) VALUES (?, ?) "
+            "ON CONFLICT(index_code) DO UPDATE SET "
+            "index_name=excluded.index_name, updated_at=datetime('now')",
+            (index_code, index_name)
+        )
+        self._conn.commit()
+
+    def get_index_codes(self) -> List[str]:
+        """已入库的指数代码（按代码排序；不含只有名称、没有行情的空壳）"""
+        cursor = self._conn.execute(
+            "SELECT DISTINCT index_code FROM index_daily ORDER BY index_code"
+        )
+        return [row[0] for row in cursor.fetchall()]
+
+    def get_index_names(self) -> Dict[str, str]:
+        """{index_code: index_name}"""
+        cursor = self._conn.execute(
+            "SELECT index_code, index_name FROM index_meta ORDER BY index_code"
+        )
+        return {row[0]: row[1] for row in cursor.fetchall()}
+
+    def get_latest_index_date(self, index_code: str) -> Optional[int]:
+        """指数最新行情日期"""
+        row = self._conn.execute(
+            "SELECT MAX(date) FROM index_daily WHERE index_code=?", (index_code,)
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def get_index_data(self, index_code: str, start_date=None, end_date=None,
+                       chronological: bool = True) -> pd.DataFrame:
+        """读取指数行情（date + INDEX_COLUMNS），与 `get_stock_data` 同参数风格"""
+        conditions = ["index_code = ?"]
+        params = [index_code]
+        if start_date is not None:
+            conditions.append("date >= ?")
+            params.append(start_date)
+        if end_date is not None:
+            conditions.append("date <= ?")
+            params.append(end_date)
+        order = "ASC" if chronological else "DESC"
+        query = (f"SELECT date, {', '.join(self.INDEX_COLUMNS)} FROM index_daily "
+                 f"WHERE {' AND '.join(conditions)} ORDER BY date {order}")
+        return pd.read_sql_query(query, self._conn, params=params)
+
     # ==================== 股票池管理 ====================
 
     def add_to_pool(self, stock_codes: List[str], pool_type: str, auto_commit: bool = True):
@@ -553,6 +684,13 @@ class DatabaseManager:
         cursor = self._conn.execute("SELECT MIN(date), MAX(date) FROM stock_daily")
         row = cursor.fetchone()
         stats['date_range'] = (row[0], row[1])
+
+        cursor = self._conn.execute("SELECT COUNT(DISTINCT index_code), COUNT(*) FROM index_daily")
+        row = cursor.fetchone()
+        stats['index_count'], stats['index_rows'] = row[0], row[1]
+        cursor = self._conn.execute("SELECT MIN(date), MAX(date) FROM index_daily")
+        row = cursor.fetchone()
+        stats['index_date_range'] = (row[0], row[1])
 
         stats['db_size_mb'] = os.path.getsize(self.db_path) / 1024 / 1024
 
