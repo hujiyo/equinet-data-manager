@@ -95,13 +95,12 @@ ADJ_MAX_REPORT = 10         # 最多逐只报告多少只，其余合并成一�
 
 
 def _check_adj_baseline(con) -> List[Finding]:
-    """按 `adjust_factor` 事件表重算 k(d)，与 `stock_daily.adj_factor` 逐日比对。
+    """核对库内 adj_factor 是否等于按 `adjust_factor` 事件表展开的因子。
 
-    `close_adj == close * adj_factor` 只是复算 materialize 的同一条公式，因子取错时
-    照样成立，无法发现「首个除权日之前硬编码 1.0」这类基线错误。这里从事件表独立
-    展开区间（`load_spans`），把重算值当作期望值。抽样 40 只：首事件因子偏离 1
-    超过 5% 的股票全部纳入（换码/重组股），其余用固定种子随机抽取，每只比对全部
-    交易日（约 12 万个日期，1 秒内）。
+    期望值由事件表经 `load_spans` 展开为日期区间后逐日取值，与
+    `stock_daily.adj_factor` 比对。抽样上限 40 只：首事件因子与 1 偏离超过 5%
+    的股票优先纳入（超过 40 只时按偏离程度取前 40），其余用固定种子随机抽取，
+    每只比对全部交易日（约 12 万个日期，1 秒内）。
     """
     try:
         first = {}
@@ -112,13 +111,21 @@ def _check_adj_baseline(con) -> List[Finding]:
             first.setdefault(code, k)
         all_codes = sorted(
             {r[0] for r in con.execute('SELECT DISTINCT stock_code FROM adjust_factor')})
-    except sqlite3.OperationalError:
-        return [Finding('复权基线', 'error',
-                        'adjust_factor 事件表不存在 —— 无法核对库内 adj_factor '
-                        '是否按事件表展开')]
+    except sqlite3.OperationalError as e:
+        msg = str(e).lower()
+        if 'no such table' in msg:
+            desc = 'adjust_factor 事件表不存在 —— 无法核对库内 adj_factor 是否按事件表展开'
+        else:
+            desc = f'adjust_factor 事件表查询失败（{e}）—— 无法核对库内 adj_factor'
+        return [Finding('复权基线', 'error', desc)]
 
-    priority = sorted((c for c in all_codes if abs(first[c] - 1.0) > ADJ_PRIORITY_DEV),
-                      key=lambda c: (-abs(first[c] - 1.0), c))[:ADJ_SAMPLE_TOTAL]
+    if not all_codes:
+        return [Finding('复权基线', 'error',
+                        'adjust_factor 事件表为空，无法核对 adj_factor，请先 --fetch')]
+
+    priority = sorted((c for c in all_codes
+                       if abs(first.get(c, 1.0) - 1.0) > ADJ_PRIORITY_DEV),
+                      key=lambda c: (-abs(first.get(c, 1.0) - 1.0), c))[:ADJ_SAMPLE_TOTAL]
     priority_set = set(priority)
     rest = [c for c in all_codes if c not in priority_set]
     rng = random.Random(ADJ_RANDOM_SEED)
@@ -234,20 +241,43 @@ def run_all(db_path: str = DEFAULT_DB) -> List[Finding]:
         con.close()
         return out
 
-    # --- 不变量 2：后复权列必须已物化 ---
+    # --- 不变量 2：后复权列必须已物化且与因子列一致 ---
     # 用 _q_opt：复权**列**本身可能还没建出来（没跑过 adjust_factor），
     # 那是「尚未物化」这个事实，应当报出来，而不是让 selfcheck 崩掉。
-    # 因子是否正确由 run_fast 的 `_check_adj_baseline` 按事件表重算比对。
+    # 因子本身是否按事件表展开由 run_fast 的 `_check_adj_baseline` 比对；
+    # 这里逐行核对 close_adj 与 close * adj_factor 是否一致。
+    tol = 1e-8
     n_null = _q_opt(con, 'SELECT COUNT(*) FROM stock_daily WHERE adj_factor IS NULL')
-    if n_null is None:
+    n_null_ca = _q_opt(con, 'SELECT COUNT(*) FROM stock_daily WHERE close_adj IS NULL')
+    n_mismatch = _q_opt(
+        con, 'SELECT COUNT(*) FROM stock_daily WHERE close > 0 AND '
+             'abs(close_adj - close*adj_factor) > '
+             f'{tol} * max(1.0, abs(close*adj_factor))')
+    if n_null is None or n_null_ca is None or n_mismatch is None:
         out.append(Finding('复权物化', 'error',
                            '复权列（adj_factor / *_adj）不存在 —— 从未跑过 adjust_factor。'
                            '运行 `python -m equinet_data_manager.adjust_factor '
                            '--fetch --only-missing --materialize`'))
-    elif n_null:
-        out.append(Finding('复权物化', 'error',
-                           f'{n_null:,} 行 adj_factor 为 NULL —— 增量更新后的新行必然如此。'
-                           f'运行 adjust_factor --fetch --only-missing --materialize'))
+    else:
+        if n_null:
+            out.append(Finding('复权物化', 'error',
+                               f'{n_null:,} 行 adj_factor 为 NULL —— 增量更新后的新行必然如此。'
+                               f'运行 adjust_factor --fetch --only-missing --materialize'))
+        if n_null_ca:
+            out.append(Finding('复权物化', 'error',
+                               f'{n_null_ca:,} 行 close_adj 为 NULL —— 复权列半物化'))
+        if n_mismatch:
+            samples = con.execute(
+                'SELECT stock_code, date, close, adj_factor, close_adj '
+                'FROM stock_daily WHERE close > 0 AND abs(close_adj - close*adj_factor) > '
+                f'{tol} * max(1.0, abs(close*adj_factor)) ORDER BY stock_code, date LIMIT 5'
+            ).fetchall()
+            detail = '；'.join(
+                f'{c} {d}: close={cl} adj_factor={k} close_adj={ca}'
+                for c, d, cl, k, ca in samples)
+            out.append(Finding('复权物化', 'error',
+                               f'{n_mismatch:,} 行 close_adj ≠ close × adj_factor（容差 '
+                               f'{tol} 相对）—— 示例 {detail}'))
 
     # --- 不变量 2：必需列不得为空（门禁的兜底断言） ---
     for col in ('open', 'high', 'low', 'close', 'vwap', 'volume', 'amount'):

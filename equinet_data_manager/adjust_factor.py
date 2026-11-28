@@ -335,15 +335,17 @@ def materialize(db_path, only_codes=None):
 # ==================== 验证 ====================
 
 def verify(db_path, n_stocks=5):
-    """抽样：用因子派生的 close_adj 与 baostock 直接拉的后复权 close 比对"""
+    """抽样：用因子派生的 close_adj 与 baostock 直接拉的后复权 close 比对
+
+    baostock 的 close_hfq 在换码/重组股（首事件因子偏离 1 超过 5%）的首个除权日
+    之前按不复权价返回，该段不作为 oracle；这些股票只比对首个除权日及之后的日期。
+    """
     import baostock as bs
     con = sqlite3.connect(f'file:{db_path.replace(chr(92), "/")}?mode=ro', uri=True)
     codes = [r[0] for r in con.execute(
         "SELECT stock_code FROM stock_daily WHERE close_adj IS NOT NULL "
         "GROUP BY stock_code ORDER BY stock_code LIMIT ?", (n_stocks,))]
-    # 验证范围按**库内实际数据**取，不写死日期。
-    # 原来 end_date 硬编码为 '2026-09-25'：那是写这段代码的日子。数据一旦更新到
-    # 该日期之后，验证会静默停止覆盖新数据 —— 而它恰恰是整条复权链的**唯一**安全网。
+    # 验证范围按库内实际数据取，数据更新后自动覆盖到最新交易日。
     max_date = con.execute('SELECT MAX(date) FROM stock_daily').fetchone()[0]
     if max_date is None:
         print('stock_daily 为空，无可验证数据')
@@ -353,8 +355,13 @@ def verify(db_path, n_stocks=5):
 
     lg = bs.login()
     print(f'登录 {lg.error_code}  验证区间 2000-01-01 ~ {end_date}')
-    ok = bad = 0
+    ok = bad = skipped = 0
     for code in codes:
+        first_ev = con.execute(
+            'SELECT divid_operate_date, back_adjust_factor FROM adjust_factor '
+            'WHERE stock_code=? AND divid_operate_date > 0 '
+            'ORDER BY divid_operate_date LIMIT 1', (code,)).fetchone()
+        skip_before = first_ev[0] if first_ev and abs(first_ev[1] - 1.0) > 0.05 else None
         rs = bs.query_history_k_data_plus(
             _to_bs_code(code), "date,close", start_date='2000-01-01',
             end_date=end_date, frequency='d', adjustflag='1')
@@ -366,18 +373,24 @@ def verify(db_path, n_stocks=5):
         truth = {int(r[0].replace('-', '')): float(r[1]) for r in rows if r[1]}
         mine = dict(con.execute(
             'SELECT date, close_adj FROM stock_daily WHERE stock_code=?', (code,)))
-        n_ok = n_bad = 0
+        n_ok = n_bad = n_skip = 0
         for d, v in mine.items():
+            if skip_before is not None and d < skip_before:
+                n_skip += 1
+                continue
             if d in truth and v and truth[d]:
                 if abs(v - truth[d]) / truth[d] < 1e-6:
                     n_ok += 1
                 else:
                     n_bad += 1
-        print(f'  {code}: 一致 {n_ok:,}  不一致 {n_bad:,}')
-        ok += n_ok; bad += n_bad
+        suffix = f'  跳过首事件前 {n_skip:,}' if skip_before is not None else ''
+        print(f'  {code}: 一致 {n_ok:,}  不一致 {n_bad:,}{suffix}')
+        ok += n_ok; bad += n_bad; skipped += n_skip
     bs.logout()
     con.close()
-    print(f'\n合计: 一致 {ok:,}, 不一致 {bad:,}  →  {"通过" if bad == 0 else "未通过"}')
+    print(f'\n合计: 一致 {ok:,}, 不一致 {bad:,}'
+          + (f', 跳过首事件前 {skipped:,}' if skipped else '')
+          + f'  →  {"通过" if bad == 0 else "未通过"}')
     return bad == 0
 
 
