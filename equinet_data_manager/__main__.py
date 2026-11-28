@@ -101,7 +101,11 @@ def handle_update(db: DatabaseManager):
     data_source = resolve_data_source()
     from .update import create_updater
     updater = create_updater(db, data_source, enable_backup)
-    updater.update_all_stocks(mode, stock_codes)
+    summary = updater.update_all_stocks(mode, stock_codes)
+    if summary and (summary.get('failed') or summary.get('partial_gate')
+                    or summary.get('feature_failed') or summary.get('error')):
+        return 1
+    return 0
 
 
 def handle_select(db: DatabaseManager):
@@ -322,6 +326,7 @@ def handle_index_update(db: DatabaseManager):
 def main():
     """主交互循环"""
     db = DatabaseManager()
+    exit_code = 0
 
     try:
         while True:
@@ -331,7 +336,9 @@ def main():
             if choice == '0':
                 handle_sql(db)
             elif choice == '1':
-                handle_update(db)
+                # 退出码取会话内累计最大值，只增不减：下一次 update 成功也不会重置，
+                # 本轮出现过失败则进程最终以 1 退出。其它 handler 返回 None，按 0 处理。
+                exit_code = max(exit_code, handle_update(db) or 0)
             elif choice == '2':
                 handle_select(db)
             elif choice == '3':
@@ -362,6 +369,8 @@ def main():
         print("\n中断退出")
     finally:
         db.close()
+
+    sys.exit(exit_code)
 
 
 if __name__ == '__main__':
