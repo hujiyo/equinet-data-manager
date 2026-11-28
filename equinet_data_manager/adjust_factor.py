@@ -13,7 +13,12 @@
 ## 因子推导规则（实测确认）
 
     对日期 d：k(d) = 「dividOperateDate <= d 的最近一条 backAdjustFactor」
-    若 d 早于所有除权日，则 k(d) = 1.0
+    若 d 早于所有除权日，则 k(d) = 首个事件的 backAdjustFactor（整体尺度）；
+    无除权事件时 k(d) = 1.0
+
+    首个事件因子本身可能不是 1：baostock 对换码/重组股（001914 / 001872 / 600018）
+    返回 6.411 / 3.526 / 9.779。首个除权日之前的历史段必须整体乘上该因子，
+    否则首个除权日当天 close_adj 会从 close*1.0 跳到 close*k0，产生假收益。
 
 验证：对 600519 / 601003 全历史逐日比对 `close_hfq / close_unadj` 与推导值，
 6,086 / 4,763 个交易日**零不符**（最大相对误差 2e-16）。
@@ -262,7 +267,11 @@ def ensure_adj_columns(db_path):
 
 
 def load_spans(con, stock_code):
-    """把事件级因子展开成 (start_date, end_date, k) 区间（闭区间，end=None 表示开放）"""
+    """把事件级因子展开成 (start_date, end_date, k) 区间（闭区间，end=None 表示开放）
+
+    首段（首个除权日之前）取首个事件自身的 back_adjust_factor：它代表换码/重组股
+    在数据起点就成立的复权尺度，与后续各段用同一参考系，复权收益才与不复权收益一致。
+    """
     ev = con.execute(
         'SELECT divid_operate_date, back_adjust_factor FROM adjust_factor '
         'WHERE stock_code = ? ORDER BY divid_operate_date', (stock_code,)).fetchall()
@@ -271,8 +280,7 @@ def load_spans(con, stock_code):
     spans = []
     if not ev:
         return [(None, None, 1.0)]
-    if ev[0][0] > 0:
-        spans.append((None, ev[0][0] - 1, 1.0))       # 首次除权之前
+    spans.append((None, ev[0][0] - 1, ev[0][1]))       # 首次除权之前：整体尺度
     for i, (d, k) in enumerate(ev):
         end = ev[i + 1][0] - 1 if i + 1 < len(ev) else None
         spans.append((d, end, k))
