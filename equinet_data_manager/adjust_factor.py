@@ -13,7 +13,12 @@
 ## 因子推导规则（实测确认）
 
     对日期 d：k(d) = 「dividOperateDate <= d 的最近一条 backAdjustFactor」
-    若 d 早于所有除权日，则 k(d) = 1.0
+    若 d 早于所有除权日，则 k(d) = 首个事件的 backAdjustFactor（整体尺度）；
+    无除权事件时 k(d) = 1.0
+
+    首个事件因子本身可能不是 1：baostock 对换码/重组股（001914 / 001872 / 600018）
+    返回 6.411 / 3.526 / 9.779。首个除权日之前的历史段必须整体乘上该因子，
+    否则首个除权日当天 close_adj 会从 close*1.0 跳到 close*k0，产生假收益。
 
 验证：对 600519 / 601003 全历史逐日比对 `close_hfq / close_unadj` 与推导值，
 6,086 / 4,763 个交易日**零不符**（最大相对误差 2e-16）。
@@ -262,7 +267,11 @@ def ensure_adj_columns(db_path):
 
 
 def load_spans(con, stock_code):
-    """把事件级因子展开成 (start_date, end_date, k) 区间（闭区间，end=None 表示开放）"""
+    """把事件级因子展开成 (start_date, end_date, k) 区间（闭区间，end=None 表示开放）
+
+    首段（首个除权日之前）取首个事件自身的 back_adjust_factor：它代表换码/重组股
+    在数据起点就成立的复权尺度，与后续各段用同一参考系，复权收益才与不复权收益一致。
+    """
     ev = con.execute(
         'SELECT divid_operate_date, back_adjust_factor FROM adjust_factor '
         'WHERE stock_code = ? ORDER BY divid_operate_date', (stock_code,)).fetchall()
@@ -271,8 +280,7 @@ def load_spans(con, stock_code):
     spans = []
     if not ev:
         return [(None, None, 1.0)]
-    if ev[0][0] > 0:
-        spans.append((None, ev[0][0] - 1, 1.0))       # 首次除权之前
+    spans.append((None, ev[0][0] - 1, ev[0][1]))       # 首次除权之前：整体尺度
     for i, (d, k) in enumerate(ev):
         end = ev[i + 1][0] - 1 if i + 1 < len(ev) else None
         spans.append((d, end, k))
@@ -327,15 +335,17 @@ def materialize(db_path, only_codes=None):
 # ==================== 验证 ====================
 
 def verify(db_path, n_stocks=5):
-    """抽样：用因子派生的 close_adj 与 baostock 直接拉的后复权 close 比对"""
+    """抽样：用因子派生的 close_adj 与 baostock 直接拉的后复权 close 比对
+
+    baostock 的 close_hfq 在换码/重组股（首事件因子偏离 1 超过 5%）的首个除权日
+    之前按不复权价返回，该段不作为 oracle；这些股票只比对首个除权日及之后的日期。
+    """
     import baostock as bs
     con = sqlite3.connect(f'file:{db_path.replace(chr(92), "/")}?mode=ro', uri=True)
     codes = [r[0] for r in con.execute(
         "SELECT stock_code FROM stock_daily WHERE close_adj IS NOT NULL "
         "GROUP BY stock_code ORDER BY stock_code LIMIT ?", (n_stocks,))]
-    # 验证范围按**库内实际数据**取，不写死日期。
-    # 原来 end_date 硬编码为 '2026-09-25'：那是写这段代码的日子。数据一旦更新到
-    # 该日期之后，验证会静默停止覆盖新数据 —— 而它恰恰是整条复权链的**唯一**安全网。
+    # 验证范围按库内实际数据取，数据更新后自动覆盖到最新交易日。
     max_date = con.execute('SELECT MAX(date) FROM stock_daily').fetchone()[0]
     if max_date is None:
         print('stock_daily 为空，无可验证数据')
@@ -345,8 +355,13 @@ def verify(db_path, n_stocks=5):
 
     lg = bs.login()
     print(f'登录 {lg.error_code}  验证区间 2000-01-01 ~ {end_date}')
-    ok = bad = 0
+    ok = bad = skipped = 0
     for code in codes:
+        first_ev = con.execute(
+            'SELECT divid_operate_date, back_adjust_factor FROM adjust_factor '
+            'WHERE stock_code=? AND divid_operate_date > 0 '
+            'ORDER BY divid_operate_date LIMIT 1', (code,)).fetchone()
+        skip_before = first_ev[0] if first_ev and abs(first_ev[1] - 1.0) > 0.05 else None
         rs = bs.query_history_k_data_plus(
             _to_bs_code(code), "date,close", start_date='2000-01-01',
             end_date=end_date, frequency='d', adjustflag='1')
@@ -358,18 +373,24 @@ def verify(db_path, n_stocks=5):
         truth = {int(r[0].replace('-', '')): float(r[1]) for r in rows if r[1]}
         mine = dict(con.execute(
             'SELECT date, close_adj FROM stock_daily WHERE stock_code=?', (code,)))
-        n_ok = n_bad = 0
+        n_ok = n_bad = n_skip = 0
         for d, v in mine.items():
+            if skip_before is not None and d < skip_before:
+                n_skip += 1
+                continue
             if d in truth and v and truth[d]:
                 if abs(v - truth[d]) / truth[d] < 1e-6:
                     n_ok += 1
                 else:
                     n_bad += 1
-        print(f'  {code}: 一致 {n_ok:,}  不一致 {n_bad:,}')
-        ok += n_ok; bad += n_bad
+        suffix = f'  跳过首事件前 {n_skip:,}' if skip_before is not None else ''
+        print(f'  {code}: 一致 {n_ok:,}  不一致 {n_bad:,}{suffix}')
+        ok += n_ok; bad += n_bad; skipped += n_skip
     bs.logout()
     con.close()
-    print(f'\n合计: 一致 {ok:,}, 不一致 {bad:,}  →  {"通过" if bad == 0 else "未通过"}')
+    print(f'\n合计: 一致 {ok:,}, 不一致 {bad:,}'
+          + (f', 跳过首事件前 {skipped:,}' if skipped else '')
+          + f'  →  {"通过" if bad == 0 else "未通过"}')
     return bad == 0
 
 
