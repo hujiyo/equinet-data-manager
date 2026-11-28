@@ -57,6 +57,10 @@ INDEX_FIELDS = 'date,open,high,low,close,preclose,volume,amount,pctChg'
 # 需要更长的指数历史（上证指数可追到 1990）就显式 --start。
 DEFAULT_START = '2010-01-01'
 
+# 逐只校验的容忍窗口：指数最新日期允许比 stock_daily 最新日期落后的交易日数。
+# 源端指数与个股的收盘入库时间有先后，0 天会把正常的同日延迟判成过期。
+INDEX_MAX_LAG_TRADING_DAYS = 5
+
 _QUERY_TIMEOUT = 60
 
 
@@ -100,11 +104,79 @@ def _next_start(last_date: int) -> str:
     return d.strftime('%Y-%m-%d')
 
 
+def _freshness_clock(db: DatabaseManager):
+    """(stock_daily 最新日期, 允许落后到的阈值日期)。
+
+    阈值 = 最新日期往回数 `INDEX_MAX_LAG_TRADING_DAYS` 个交易日；交易日历不足
+    该窗口时取库内最早日期。只读 `stock_daily` 的日期列，不碰行情值。
+    """
+    dates = [r[0] for r in db._conn.execute(
+        'SELECT DISTINCT date FROM stock_daily ORDER BY date')]
+    if not dates:
+        return None, None
+    pos = max(len(dates) - 1 - INDEX_MAX_LAG_TRADING_DAYS, 0)
+    return dates[-1], dates[pos]
+
+
+def validate_indices(db: DatabaseManager, codes) -> tuple:
+    """逐只校验指数行情，返回 (通过只数, 问题明细列表)。
+
+    每只都必须：行数 > 0、日期无重复、最新日期不落后于个股数据的最新交易日
+    超过 `INDEX_MAX_LAG_TRADING_DAYS`。任何一只不满足都说明「指数表」整体不可用，
+    不能因为本轮有一两只拉到数据就登记 fresh。
+    """
+    stock_last, threshold = _freshness_clock(db)
+    if threshold is None:
+        return 0, ['stock_daily 为空，无法判定指数最新日期是否落后（先更新个股行情）']
+
+    ok = 0
+    problems = []
+    for code in codes:
+        df = db.get_index_data(code)
+        n_rows = len(df)
+        if n_rows == 0:
+            problems.append(f'{code}: 0 行（未入库）')
+            continue
+        dates = df['date'].astype('int64')
+        n_unique = int(dates.nunique())
+        latest = int(dates.max())
+        if n_unique != n_rows:
+            problems.append(f'{code}: {n_rows} 行只有 {n_unique} 个不同日期（日期重复）')
+            continue
+        if latest < threshold:
+            problems.append(
+                f'{code}: 最新日期 {latest} 落后于 stock_daily 最新日期 {stock_last} '
+                f'的 {INDEX_MAX_LAG_TRADING_DAYS} 个交易日窗口（阈值 {threshold}）')
+            continue
+        ok += 1
+    return ok, problems
+
+
+def cleanup_removed_indices(db: DatabaseManager, keep_codes) -> list:
+    """删除不在当前指数代码清单里的 index_daily 行（--full 用）。
+
+    清单来自包内 `INDEX_REGISTRY`（当前 9 只）加上本轮显式 `--codes` 的代码：
+    后者是调用方明确要求入库的，不能刚写进去就被当成「已下架」删掉。
+    """
+    removed = []
+    for code in db.get_index_codes():
+        if code in keep_codes:
+            continue
+        n = db._conn.execute('SELECT COUNT(*) FROM index_daily WHERE index_code=?',
+                             (code,)).fetchone()[0]
+        db._conn.execute('DELETE FROM index_daily WHERE index_code=?', (code,))
+        removed.append((code, n))
+    if removed:
+        db._conn.commit()
+    return removed
+
+
 def update_indices(db: DatabaseManager, codes=None, start: str = None,
                    full: bool = False, backup: bool = False) -> dict:
-    """增量（或全量）更新指数行情，返回 {ok, failed, rows}。
+    """增量（或全量）更新指数行情，返回 {ok, failed, rows, problems}。
 
     `full` 从 `start`（默认 DEFAULT_START）重拉；否则从库里每只指数的最新日 +1 起拉。
+    `ok` 是**逐只校验通过**的只数，不是「拉到数据」的只数；`problems` 是缺失/过期明细。
     """
     import baostock as bs
 
@@ -115,7 +187,7 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
         db.backup_database()
 
     _login(bs)
-    ok, failed, rows_written = 0, [], 0
+    failed, rows_written = [], 0
     try:
         for i, code in enumerate(requested, 1):
             try:
@@ -129,7 +201,6 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
             query_start = _next_start(last) if last else (start or DEFAULT_START)
             if query_start > end_date:
                 print(f'[{i}/{len(requested)}] {code} {name}: 已最新（{last}）')
-                ok += 1
                 continue
 
             rs = bs.query_history_k_data_plus(
@@ -145,7 +216,6 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
                 raw.append(rs.get_row_data())
             if not raw:
                 print(f'[{i}/{len(requested)}] {code} {name}: 源端无新数据（{query_start}~{end_date}）')
-                ok += 1
                 continue
 
             df = _normalize(pd.DataFrame(raw, columns=rs.fields))
@@ -154,18 +224,47 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
             rows_written += written
             print(f'[{i}/{len(requested)}] {code} {name}: {query_start}~{end_date} '
                   f'写入 {written} 行（源端返回 {len(df)} 行）')
-            ok += 1
     finally:
         bs.logout()
 
     if any(db.gate_stats.values()):
         db.report_gate_stats()
 
-    if ok:
+    if full:
+        keep = {c for c, _ in INDEX_REGISTRY} | set(requested)
+        removed = cleanup_removed_indices(db, keep)
+        if removed:
+            n = sum(r[1] for r in removed)
+            print(f'[清理] --full：删除 {len(removed)} 个已下架指数代码的 {n:,} 行'
+                  f'（{", ".join(c for c, _ in removed)}）')
+        else:
+            print('[清理] --full：库里没有不在当前清单内的指数代码')
+
+    # 校验「清理后仍保留的代码」：库里所有指数行 + 本轮请求的代码。
+    # 只校验 requested 会让 --full --codes 保留下的其它过期指数白白绿灯。
+    validate_codes = sorted(set(db.get_index_codes()) | set(requested))
+    ok, problems = validate_indices(db, validate_codes)
+    if problems:
+        print(f'[校验] 缺失或过期 {len(problems)} 只：')
+        for p in problems:
+            print(f'  {p}')
+    else:
+        print(f'[校验] 通过 {ok} 只：行数>0、日期不重复、最新日期在 '
+              f'{INDEX_MAX_LAG_TRADING_DAYS} 个交易日窗口内')
+
+    # 只有「拉取无失败 + 逐只校验全过」才登记新鲜度：任何一只缺失/过期时登记
+    # fresh 会让训练门禁把不完整的指数表当成可用数据。
+    if not failed and not problems:
+        # rows 只记实际写入行数（源端返回行会被门禁剔除、重复日期会被 upsert 合并）。
         provenance.record(db.db_path, key=provenance.KEY_INDEX,
                           scope=f'{ok} 只指数' + ('（全量重拉）' if full else ''),
-                          rows=rows_written)
-    return {'ok': ok, 'failed': failed, 'rows': rows_written}
+                          rows=rows_written,
+                          detail=f'ok={ok} 只 / 缺失或过期 0 只')
+    else:
+        print(f'[provenance] 未登记 {provenance.KEY_INDEX}：'
+              f'ok={ok} 只 / 缺失或过期 {len(problems)} 只'
+              f' / 拉取失败 {len(failed)} 只')
+    return {'ok': ok, 'failed': failed, 'rows': rows_written, 'problems': problems}
 
 
 def main(argv=None):
@@ -184,9 +283,12 @@ def main(argv=None):
         result = update_indices(db, codes=args.codes, start=args.start,
                                 full=args.full, backup=args.backup)
 
-    print(f'完成：{result["ok"]} 只指数，写入 {result["rows"]} 行')
+    print(f'完成：通过逐只校验 {result["ok"]} 只指数，写入 {result["rows"]} 行')
     if result['failed']:
         print(f'失败：{", ".join(result["failed"])}')
+    if result['problems']:
+        print(f'缺失或过期 {len(result["problems"])} 只')
+    if result['failed'] or result['problems']:
         return 1
     return 0
 

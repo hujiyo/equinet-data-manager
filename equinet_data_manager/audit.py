@@ -7,7 +7,9 @@
     python -m equinet_data_manager.audit --pool pit         # 扫 PIT 池（默认取 contract.CURRENT_POOL）
     python -m equinet_data_manager.audit --workers 4
 
-产出**只有一张表** `data_issues`（逐条问题：股票 / 日期 / 类型 / 详情）。
+产出写两张台账：`data_issues`（逐条真实问题：股票 / 日期 / 类型 / 详情）与
+`audit_scan`（逐股扫描状态：成功 / 扫描失败及异常文本）。扫描失败的股票只进
+台账，不进 `data_issues`，并让命令以非零码退出 —— 不完整的审计不能报成绿灯。
 
 ## 为什么不再有 sample_exclusion
 
@@ -65,9 +67,18 @@ CREATE TABLE IF NOT EXISTS audit_scan (
     stock_code TEXT PRIMARY KEY,
     n_rows     INTEGER,
     n_issues   INTEGER,
+    status     TEXT,                 -- 'ok' / 'error'（扫描失败）
+    detail     TEXT,                 -- 扫描失败时存异常文本
     scanned_at TEXT DEFAULT (datetime('now'))
 );
 """
+
+# 台账的「扫描状态」列。老库的 audit_scan 没有它们，ensure_schema 会幂等 ALTER 补上。
+SCAN_LEDGER_EXTRA_COLUMNS = ('status', 'detail')
+
+# `_scan_one` 用 issue_type='scan_error' 回传异常；这个类型只进台账，
+# **不进 data_issues**（后者是「数据本身有问题」的清单）。
+SCAN_ERROR_TYPE = 'scan_error'
 
 # 单一事实来源：展开已移到消费侧，这张派生表没有存在理由了。
 # 留着它只会让「库里有什么」和「代码按什么算」再次分叉。
@@ -83,7 +94,6 @@ ISSUE_LABELS = {
     'price_anomaly': '价格异常跳变（真错价；除权日与复牌日已豁免）',
     'resume_gap': '停牌后复牌跳空（正常事件，单独列出）',
     'zombie_price': '僵尸价格（停牌填充）',
-    'scan_error': '扫描失败',
 }
 
 
@@ -165,51 +175,80 @@ def _scan_one(args):
         return (stock_code, issues, n, int(mask_ex.sum()),
                 {k: int(v.sum()) for k, v in by_type.items()})
     except Exception as e:
-        return stock_code, [Issue(stock_code, 0, 'scan_error', str(e))], 0, 0, {}
+        return stock_code, [Issue(stock_code, 0, SCAN_ERROR_TYPE, str(e))], 0, 0, {}
 
 
 # ==================== 落库 ====================
+
+def _ensure_scan_columns(con: sqlite3.Connection) -> None:
+    """给已有 audit_scan 表幂等补上 status/detail 列（老库不会重建表）。"""
+    cols = {r[1] for r in con.execute('PRAGMA table_info(audit_scan)')}
+    for col in SCAN_LEDGER_EXTRA_COLUMNS:
+        if col not in cols:
+            con.execute(f'ALTER TABLE audit_scan ADD COLUMN {col} TEXT')
+
 
 def ensure_schema(db_path: str) -> None:
     con = sqlite3.connect(db_path)
     try:
         con.executescript(SCHEMA_SQL)
         con.executescript(DROP_LEGACY_SQL)
+        _ensure_scan_columns(con)
         provenance.ensure_schema(con)
         con.commit()
     finally:
         con.close()
 
 
-def persist(db_path: str, all_issues, stats, scope: str) -> int:
-    """写入 data_issues + audit_scan 台账，并登记 provenance（同一事务）"""
+def persist(db_path: str, all_issues, stats, scope: str) -> dict:
+    """写入 data_issues + audit_scan 台账，并登记 provenance（同一事务）
+
+    `data_issues` 只存真实问题（scan_error 不在其中）；扫描失败写进
+    `audit_scan.status='error'` 与 `detail`，并把失败只数带回给调用方 ——
+    否则「一半股票没扫成」会在库里长得和「全扫且干净」一样。
+
+    Returns:
+        {'n_issues': 写入 data_issues 的问题条数,
+         'scan_ok': 成功扫描的股票数, 'scan_failed': 扫描失败的股票数}
+    """
     con = sqlite3.connect(db_path)
     try:
         con.execute('PRAGMA synchronous = NORMAL')
+        # DELETE 只在确保新列存在后发生（同一事务里 ALTER 也可回滚）
+        _ensure_scan_columns(con)
         con.execute('DELETE FROM data_issues')
         con.execute('DELETE FROM audit_scan')
 
         n_iss = 0
+        n_failed = 0
         scan_rows = []
         for code, issues in all_issues.items():
-            rows = [i.as_row() for i in issues if i.issue_type != 'scan_error']
+            scan_error = next((i for i in issues if i.issue_type == SCAN_ERROR_TYPE), None)
+            rows = [i.as_row() for i in issues if i.issue_type != SCAN_ERROR_TYPE]
             if rows:
                 con.executemany(
                     'INSERT OR REPLACE INTO data_issues '
                     '(stock_code, date, issue_type, detail) VALUES (?,?,?,?)', rows)
                 n_iss += len(rows)
-            # 台账记「扫过」，与「有问题」无关 —— 干净股票也要留下被扫过的证据
-            if issues and issues[0].issue_type == 'scan_error':
-                continue
-            scan_rows.append((code, stats['rows_by_stock'].get(code, 0), len(rows)))
+            if scan_error is not None:
+                # 台账记「扫过」，并记清是成功还是失败 —— 干净股票也要留下被扫过的证据
+                n_failed += 1
+                scan_rows.append((code, stats['rows_by_stock'].get(code, 0), 0,
+                                  'error', scan_error.detail))
+            else:
+                scan_rows.append((code, stats['rows_by_stock'].get(code, 0), len(rows),
+                                  'ok', None))
         con.executemany(
-            'INSERT OR REPLACE INTO audit_scan (stock_code, n_rows, n_issues) VALUES (?,?,?)',
+            'INSERT OR REPLACE INTO audit_scan '
+            '(stock_code, n_rows, n_issues, status, detail) VALUES (?,?,?,?,?)',
             scan_rows)
 
         counts = Counter(i.issue_type
                          for lst in all_issues.values() for i in lst
-                         if i.issue_type != 'scan_error')
-        detail = '; '.join(f'{k}×{v}' for k, v in sorted(counts.items()))
+                         if i.issue_type != SCAN_ERROR_TYPE)
+        parts = [f'{k}×{v}' for k, v in sorted(counts.items())]
+        parts.append(f'scan_error={n_failed}只')
+        detail = '; '.join(parts)
 
         # 与上面同一事务登记：不可能出现「表写了但没登记」的中间态
         provenance.record(key=provenance.KEY_ISSUES, scope=scope, rows=n_iss,
@@ -218,24 +257,30 @@ def persist(db_path: str, all_issues, stats, scope: str) -> int:
     finally:
         con.close()
 
+    n_ok = len(scan_rows) - n_failed
     n_rows = stats['n_rows']
     print(f'\n已写入: data_issues {n_iss:,} 条（范围={scope}）')
-    print(f'扫描台账 audit_scan: {len(scan_rows):,} 只（含无问题的股票）')
+    print(f'扫描台账 audit_scan: {len(scan_rows):,} 只（成功 {n_ok:,} / 失败 {n_failed:,}）')
+    if n_failed:
+        print(f'扫描失败 {n_failed:,} 只（status=\'error\'，异常文本见 audit_scan.detail）')
     print(f'会排除的采样起始位置: {stats["n_excluded_positions"]:,} 个'
           f'（占已扫行数 {n_rows:,} 的 '
           f'{stats["n_excluded_positions"]/max(n_rows,1)*100:.3f}%）')
     print(f'provenance 已登记: {provenance.KEY_ISSUES} scope={scope}')
-    return n_iss
+    return {'n_issues': n_iss, 'scan_ok': n_ok, 'scan_failed': n_failed}
 
 
 def print_report(all_issues, stats, elapsed):
     counter = Counter()
     by_stock = defaultdict(int)
+    errs = []
     for code, issues in all_issues.items():
         for iss in issues:
+            if iss.issue_type == SCAN_ERROR_TYPE:
+                errs.append(iss)
+                continue
             counter[iss.issue_type] += 1
-            if iss.issue_type != 'scan_error':
-                by_stock[code] += 1
+            by_stock[code] += 1
 
     n_rows = stats['n_rows']
     print()
@@ -243,6 +288,11 @@ def print_report(all_issues, stats, elapsed):
     print('数据质量审计报告')
     print('=' * 68)
     print(f'扫描股票数: {len(all_issues):,}   扫描行情行数: {n_rows:,}   耗时: {elapsed:.1f}s')
+    if errs:
+        # 扫描失败不是「数据问题」，也不该被当成「干净」：单独、显眼地报出来
+        examples = '；'.join(f'{i.stock_code}: {i.detail}' for i in errs[:3])
+        print(f'扫描失败 {len(errs):,} 只（示例 {examples}'
+              f'{f"；其余 {len(errs) - 3:,} 只" if len(errs) > 3 else ""}）')
 
     print('\n--- 问题分布 ---')
     if not counter:
@@ -250,12 +300,6 @@ def print_report(all_issues, stats, elapsed):
     for kind, n in counter.most_common():
         share = n / n_rows * 100 if n_rows else 0
         print(f'  {ISSUE_LABELS.get(kind, kind):34s} {n:>9,}  ({share:6.3f}% of rows)')
-
-    errs = [i for lst in all_issues.values() for i in lst if i.issue_type == 'scan_error']
-    if errs:
-        print(f'\n  [!] 扫描出错 {len(errs)} 只，前 10:')
-        for i in errs[:10]:
-            print(f'      {i.stock_code}: {i.detail}')
 
     print('\n--- 问题最多的股票（前 12）---')
     for code, n in sorted(by_stock.items(), key=lambda x: -x[1])[:12]:
@@ -295,7 +339,7 @@ def print_report(all_issues, stats, elapsed):
     print('=' * 68)
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description='EquiNet 离线数据质量审计')
     ap.add_argument('--db', default=DEFAULT_DB, help='数据库路径')
     ap.add_argument('--pool', default=CURRENT_POOL, choices=['selected', 'all', 'pit'],
@@ -309,7 +353,7 @@ def main():
     db_path = os.path.abspath(args.db)
     if not os.path.exists(db_path):
         print(f'✗ 数据库不存在: {db_path}')
-        sys.exit(1)
+        return 1
 
     t0 = time.time()
     if args.pool == 'all':
@@ -321,7 +365,7 @@ def main():
         codes = load_stock_codes(db_path, args.pool)
     if not codes:
         print(f'✗ 池 {args.pool!r} 为空（PIT 池需先跑 pit_pool --write）')
-        sys.exit(1)
+        return 1
 
     con = connect_ro(db_path)
     global_min_date = con.execute('SELECT MIN(date) FROM stock_daily').fetchone()[0] or 0
@@ -356,12 +400,20 @@ def main():
     elapsed = time.time() - t0
     print_report(all_issues, stats, elapsed)
 
+    scan_failed = sum(1 for lst in all_issues.values()
+                      for i in lst if i.issue_type == SCAN_ERROR_TYPE)
     if args.write:
         ensure_schema(db_path)
-        persist(db_path, all_issues, stats, pool_scope_label(args.pool))
+        result = persist(db_path, all_issues, stats, pool_scope_label(args.pool))
+        scan_failed = result['scan_failed']
     else:
         print('\n(未写入数据库。加 --write 可持久化 data_issues 并登记 provenance)')
 
+    if scan_failed:
+        print(f'\n✗ 扫描失败 {scan_failed:,} 只 —— 审计结论不完整，退出码 1')
+        return 1
+    return 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

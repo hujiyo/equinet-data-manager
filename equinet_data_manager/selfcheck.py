@@ -93,6 +93,66 @@ ADJ_RANDOM_SEED = 20261129  # 固定随机种子：同一库每次抽到同一�
 ADJ_MISMATCH_TOL = 1e-6     # 相对容差
 ADJ_MAX_REPORT = 10         # 最多逐只报告多少只，其余合并成一条
 
+# ==================== provenance 新鲜度分级 ====================
+#
+# 过期分两档：会直接喂坏训练输入的（审计与特征）必须 error；
+# 其余有更新流程兜底的只需 warn。这是显式全集 —— 新增/删除 provenance key
+# 时下面的断言会拦住「某个 key 悄悄没被分级」。
+PROVENANCE_STALE_LEVEL = {
+    provenance.KEY_INGEST: 'warn',       # 它本身就是时钟，过期只能说明登记滞后
+    provenance.KEY_INDEX: 'warn',
+    provenance.KEY_STATUS: 'warn',
+    provenance.KEY_ADJUST: 'warn',
+    provenance.KEY_FEATURES: 'error',
+    provenance.KEY_ISSUES: 'error',
+    provenance.KEY_POOL_PIT: 'warn',
+}
+assert set(PROVENANCE_STALE_LEVEL) == set(provenance.DEPENDENCIES), \
+    'provenance.DEPENDENCIES 与过期分级集合不一致：新 key 必须在这里归类'
+
+
+def _freshness_findings(db_path: str, meta: dict) -> List[Finding]:
+    """按 key 分级报告 provenance 过期，并核对上游登记是否覆盖下游的时钟。
+
+    两个事实来源（都是元数据，不扫大表）：
+    1. 该 key 的 `source_max_date` 与当前 `stock_daily.max(date)` 比较 —— 过期；
+    2. `provenance.DEPENDENCIES` 声明的上游 key 的 `source_max_date` 与该 key 的
+       `source_max_date` 比较 —— 下游是在上游还没覆盖到那段数据时算出来的。
+
+    「从未登记」也必须是可见结论（warn），不能静默放行：例如指数更新逐只校验失败时
+    会刻意不登记 `index_daily.ingest`，此时它保持缺登记才是正确状态。
+    """
+    report = provenance.staleness_report(db_path)
+    out: List[Finding] = []
+    for key, level in PROVENANCE_STALE_LEVEL.items():
+        st = report.get(key) or {'state': 'missing'}
+        if st['state'] == 'stale':
+            out.append(Finding('新鲜度', level,
+                               f'{key} 已过期：生成时源数据到 {st["seen_source_max_date"]}，'
+                               f'现在到 {st["current_source_max_date"]}'
+                               f'（生成于 {st["generated_at"]}）'))
+        elif st['state'] == 'missing':
+            out.append(Finding('新鲜度', 'warn',
+                               f'{key} 从未登记 provenance —— 无法判断它是否覆盖到当前源数据'))
+    for key, upstreams in provenance.DEPENDENCIES.items():
+        info = meta.get(key)
+        if not info:
+            continue
+        seen_key = info.get('source_max_date') or 0
+        for up in upstreams:
+            up_info = meta.get(up)
+            if not up_info or up_info.get('source_max_date') is None:
+                out.append(Finding('新鲜度依赖', PROVENANCE_STALE_LEVEL[key],
+                                   f'{key} 的上游 {up} 从未登记 provenance，无法核对上下游时钟'))
+                continue
+            seen_up = up_info.get('source_max_date') or 0
+            if seen_up < seen_key:
+                out.append(Finding('新鲜度依赖', PROVENANCE_STALE_LEVEL[key],
+                                   f'{key} 的上游 {up} 最近一次登记只到 {seen_up}，'
+                                   f'而 {key} 的 source_max_date 是 {seen_key} —— '
+                                   f'{key} 是在上游尚未覆盖到这段数据时生成的'))
+    return out
+
 
 def _check_adj_baseline(con) -> List[Finding]:
     """核对库内 adj_factor 是否等于按 `adjust_factor` 事件表展开的因子。
@@ -206,24 +266,35 @@ def run_fast(db_path: str = DEFAULT_DB) -> List[Finding]:
 
     # 池内的股票是否都被审计扫过。依据 `audit_scan` 台账而不是 data_issues：
     # 干净的股票本来就没有 data_issues 行，用后者会把「扫过且干净」误判成「没扫过」。
+    # 台账为空（0 行）必须单独报 error —— 否则当池代码列表也取空时，
+    # 「missing 为空」会被读成「全都扫过」。
     if scope in ('selected', 'pit'):
-        universe = set(load_stock_codes(db_path, CURRENT_POOL))
-        try:
+        n_scan = _q_opt(con, 'SELECT COUNT(*) FROM audit_scan')
+        if n_scan is None:
+            out.append(Finding('池覆盖', 'error',
+                               'audit_scan 台账不存在 —— 无法判定池内股票是否被扫描过；先跑 audit --write'))
+        elif n_scan == 0:
+            out.append(Finding('池覆盖', 'error',
+                               'audit_scan 台账为空（0 行）—— 没有任何股票被本次审计扫描过'))
+        else:
+            universe = set(load_stock_codes(db_path, CURRENT_POOL))
             scanned = {r[0] for r in con.execute('SELECT stock_code FROM audit_scan')}
-        except sqlite3.OperationalError:
-            out.append(Finding('池覆盖', 'warn',
-                               'audit_scan 台账不存在（旧版审计产出），无法判定扫描覆盖'))
-            scanned = None
-        if scanned is not None:
             missing = universe - scanned
             if missing:
                 out.append(Finding('池覆盖', 'error',
                                    f'{len(missing):,}/{len(universe):,} 只池内股票未被本次审计扫描 '
                                    f'（示例 {sorted(missing)[:5]}）—— 它们没有质量筛查却会进训练集'))
+            # 扫描失败的股票也写进了台账（status='error'），只按「行存在」计数会把
+            # 「扫了但失败」当成「已覆盖」。老台账没有 status 列 / 历史行 status 为 NULL
+            # 都按成功处理（那些是 status 列引入前的产出）。
+            n_scan_error = _q_opt(con, "SELECT COUNT(*) FROM audit_scan WHERE status='error'")
+            if n_scan_error:
+                out.append(Finding('池覆盖', 'error',
+                                   f'{n_scan_error:,} 只股票本次审计扫描失败'
+                                   f'（异常见 audit_scan.detail）—— 审计结论不完整'))
 
-    # --- 不变量 4：新鲜度 ---
-    for p in provenance.assert_fresh(db_path, allow_missing=True):
-        out.append(Finding('新鲜度', 'warn', p))
+    # --- 不变量 4：新鲜度（按 key 分级；上游登记也要覆盖下游的时钟） ---
+    out.extend(_freshness_findings(db_path, meta))
 
     con.close()
     return out
@@ -364,20 +435,31 @@ def run_all(db_path: str = DEFAULT_DB) -> List[Finding]:
             # end_date=99999999 表示「其数据末段仍符合条件」，会一直延伸到表尾，
             # 而 stock_status 采集到了「今天」—— 股票在数据停更之后才变成 ST 的日子
             # 会被这个区间罩进去，造成假阳性（实测 002743/600439/600530 三只全是）。
-            st_leak = _q_opt(con, 'SELECT COUNT(DISTINCT pm.stock_code) FROM pool_membership pm '
-                                  'JOIN stock_status ss ON ss.stock_code=pm.stock_code '
-                                  'AND ss.date BETWEEN pm.start_date AND pm.end_date '
-                                  'AND ss.date <= (SELECT MAX(date) FROM stock_daily) '
-                                  'WHERE ss.is_st=1')
-            if st_leak is None:
+            #
+            # 空表必须先判：`st_leak = 0` 在空表下同样是 0，会被读成「无 ST 泄漏 ✓」。
+            n_status_rows = _q_opt(con, 'SELECT COUNT(*) FROM stock_status')
+            if n_status_rows is None:
                 out.append(Finding('PIT 池', 'warn',
                                    f'PIT 池 {cap:,} 只，但缺 stock_status 无法排除 ST 期'))
-            elif st_leak:
+            elif n_status_rows == 0:
                 out.append(Finding('PIT 池', 'error',
-                                   f'{st_leak:,} 只股票的池区间在数据范围内覆盖了 ST 交易日 —— '
-                                   f'pit_pool 的 isST 判定有洞'))
+                                   'stock_status 为空（0 行），无法判断 PIT 池区间是否覆盖 ST 交易日 '
+                                   '—— 不要把它读成「无 ST 泄漏」'))
             else:
-                print(f'  PIT 池 {cap:,} 只：数据范围内无 ST 泄漏 ✓')
+                st_leak = _q_opt(con, 'SELECT COUNT(DISTINCT pm.stock_code) FROM pool_membership pm '
+                                      'JOIN stock_status ss ON ss.stock_code=pm.stock_code '
+                                      'AND ss.date BETWEEN pm.start_date AND pm.end_date '
+                                      'AND ss.date <= (SELECT MAX(date) FROM stock_daily) '
+                                      'WHERE ss.is_st=1')
+                if st_leak is None:
+                    out.append(Finding('PIT 池', 'error',
+                                       f'PIT 池 {cap:,} 只，但 stock_status 缺 is_st 列 —— 无法判断 ST 泄漏'))
+                elif st_leak:
+                    out.append(Finding('PIT 池', 'error',
+                                       f'{st_leak:,} 只股票的池区间在数据范围内覆盖了 ST 交易日 —— '
+                                       f'pit_pool 的 isST 判定有洞'))
+                else:
+                    print(f'  PIT 池 {cap:,} 只：数据范围内无 ST 泄漏 ✓')
 
     con.close()
     return out
