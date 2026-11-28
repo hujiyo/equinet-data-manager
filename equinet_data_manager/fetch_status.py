@@ -40,8 +40,9 @@
 
 ## 分页与增量
 
-baostock 单次查询最多返回 2000 行，必须按日期游标翻页直到覆盖 `end_date` 或数据源无更多行；
-「一页返回 0 行」或「页长不足 2000」都表示数据源已耗尽，不是失败。
+baostock 客户端内部每页 2000 行；内部翻页失败时 `next()` 静默返回 False（不抛错），
+返回行数因此恰好停在 2000 的整数倍 —— 库里既有单次 4,323 行的股票，也有正好 2,000 行
+就停住的股票。所以「页长 == 2000」必须按日期游标续查，「页长 < 2000」才是数据源真正耗尽。
 `--only-missing` 只补齐已有股票的水位线之后的新日期，不再整只跳过。
 
 ## 内存与并发纪律
@@ -86,8 +87,9 @@ CHUNK = 20
 # 父进程的 imap 永远等不到这一片，整轮既不出进度也不提交，
 # 表现是 worker 满载但零进展。
 QUERY_TIMEOUT = 60
-# baostock 单次查询最多返回 2000 行。超过上限的数据必须按日期游标翻页，
-# 否则分页被截断却被当成「查完了」（实测 002099 的 stock_status 就停在 20170328、正好 2000 行）。
+# baostock 客户端内部按 2000 行一页取数；内部翻页失败时 next() 静默返回 False（不抛错），
+# 于是返回行数恰好停在 2000 的整数倍 —— 这不是「查完了」，而是分页被截断。
+# 因此页长 == 2000 必须换日期游标续查，页长 < 2000 才是数据源真耗尽。
 PAGE_LIMIT = 2000
 # 翻页硬上限。历史上的股票最多约 6,000 个交易日，200 页（40 万行）远高于真实数据量；
 # 真撞上说明游标没有前进，必须停下而不是无限重查。
@@ -175,10 +177,11 @@ def _collect_pages(fetch_page, start_date, end_date,
       - `ok`        False = 登录失效 / 查询异常，本次查询失败
 
     终止条件按优先级：
-      1. `ok=False`                → 查询失败，coverage='failed'（调用方计入 failed）
+      1. `ok=False`                → 查询失败，coverage='failed'；
+                                     此时 rows 是已抓到的**不完整**部分页，调用方必须丢弃
       2. 本页 0 行                  → 数据源耗尽，coverage='exhausted'
-      3. 本页行数 < page_limit      → 数据源耗尽（不满一页不可能还有下一页；
-                                     退市股因此不会无限翻页），coverage='exhausted'
+      3. 本页行数 < page_limit      → 数据源真耗尽（数据源只会给出 2000 的整数倍，
+                                     不满一页说明后面确实没有行），coverage='exhausted'
       4. `last_date >= end_date`    → 已覆盖到 end_date，coverage='complete'
       5. 页数达到 max_pages         → 游标未推进的硬护栏，coverage='page_limit'
     否则游标推进到 `last_date` 的次日继续。
@@ -365,7 +368,10 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
     # 抓失败的股票保留旧数据，任何时刻表里都有可用内容。
 
     chunks = [plan[i:i + CHUNK] for i in range(0, len(plan), CHUNK)]
-    print(f'拉取 {len(plan):,} 只股票的逐日状态（{STATUS_START} ~ {end_date}）')
+    if only_missing:
+        print(f'拉取 {len(plan):,} 只股票的逐日状态（起点按股票水位线，end={end_date}）')
+    else:
+        print(f'拉取 {len(plan):,} 只股票的逐日状态（{STATUS_START} ~ {end_date}）')
     print(f'并行度={workers}，每任务 {CHUNK} 只，共 {len(chunks):,} 个任务（并行查 / 单写）')
 
     t0 = time.time()

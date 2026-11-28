@@ -32,8 +32,8 @@ def print_header():
     print(" 8. 生成 PIT 池   (逐日市值 + 逐日非ST)")
     print(" 9. 系统自检      (不变量断言)")
     print("10. 更新大盘指数  (index_daily：上证/深证/沪深300 等)")
-    print("11. 退出")
     print("12. 采集复权因子  (除权事件因子，按股票水位线续拉)")
+    print("11. 退出")
     print("=" * 56)
 
 
@@ -244,6 +244,7 @@ def handle_adjust_factor(db: DatabaseManager):
     recheck = False
     if only_missing:
         recheck = input("对「从未除权」的股票也全量复核（较慢）？(y/N): ").strip().lower() == 'y'
+    materialize = input("是否随后物化复权列？(Y/n): ").strip().lower() != 'n'
 
     argv = ['adjust_factor', '--db', db.db_path, '--fetch',
             '--workers', str(_ask_workers())]
@@ -251,7 +252,11 @@ def handle_adjust_factor(db: DatabaseManager):
         argv.append('--only-missing')
     if recheck:
         argv.append('--recheck-no-event')
+    if materialize:
+        argv.append('--materialize')
 
+    print("本次只更新事件表；未物化的话复权价不会变，需再跑 "
+          "adjust_factor --materialize 或菜单 1。")
     from . import adjust_factor
     _run_with_argv(adjust_factor, argv)
 

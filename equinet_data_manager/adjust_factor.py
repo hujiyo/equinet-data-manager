@@ -46,8 +46,9 @@
 
 ## 分页与增量
 
-baostock 单次查询最多返回 2000 行，查询按日期游标翻页，直到覆盖 `end_date` 或
-数据源无更多行；「一页 0 行」或「页长不足 2000」都表示数据源已耗尽。
+baostock 客户端内部每页 2000 行；内部翻页失败时 `next()` 静默返回 False（不抛错），
+返回行数因此恰好停在 2000 的整数倍。所以「页长 == 2000」必须按日期游标续查，
+「页长 < 2000」才是数据源真正耗尽。
 `--only-missing` 只补每只股票最大除权日之后的新事件，不再整只跳过已有股票。
 """
 
@@ -272,12 +273,6 @@ def fetch_factors(db_path, workers=MAX_WORKERS, end_date=None, only_missing=Fals
             n_exhausted += len(exhausted)
             print(f'  完成分片 {i}/{len(tasks)}  累计事件 {len(rows):,}  错误 {len(errs):,}')
 
-    if only_missing:
-        # 增量起点晚于 FACTOR_START 时，空页只说明「没有新事件」——
-        # 占位行只属于在全历史区间内一条事件都没查到的股票。
-        event_codes = {c for c, m in event_max.items() if m > 0}
-        rows = [r for r in rows if not (r[1] == -1 and r[0] in event_codes)]
-
     print(f'\n耗时 {time.time()-t0:.1f}s  抓到事件 {len(rows):,} 条  错误 {len(errs):,}')
     print(f'  完整覆盖 {n_complete:,} 只 / 提前结束 {n_exhausted:,} 只'
           f'（复权事件通常远早于 {end_date}，属正常）')
@@ -304,6 +299,15 @@ def fetch_factors(db_path, workers=MAX_WORKERS, end_date=None, only_missing=Fals
             con.execute(
                 f'DELETE FROM adjust_factor WHERE stock_code IN '
                 f'({",".join("?" * len(batch))})', batch)
+    else:
+        # 本轮拿到真实事件的股票不再「从未除权」，删掉它的 -1 占位行，
+        # 维持「有 -1 ⇔ 从未除权」不变量，也保证占位统计与事实一致。
+        hit_codes = sorted({r[0] for r in rows if r[1] > 0})
+        for j in range(0, len(hit_codes), 900):     # 900 < SQLite 变量数上限
+            batch = hit_codes[j:j + 900]
+            con.execute(
+                f'DELETE FROM adjust_factor WHERE divid_operate_date = -1 '
+                f'AND stock_code IN ({",".join("?" * len(batch))})', batch)
     con.executemany(
         'INSERT OR REPLACE INTO adjust_factor '
         '(stock_code, divid_operate_date, fore_adjust_factor, back_adjust_factor) '
