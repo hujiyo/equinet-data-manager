@@ -33,10 +33,16 @@
 ## 用法
 
     python -m equinet_data_manager.fetch_status --fetch                # 全量（约 15 分钟）
-    python -m equinet_data_manager.fetch_status --fetch --only-missing # 断点续拉
+    python -m equinet_data_manager.fetch_status --fetch --only-missing # 按股票水位线续拉
     python -m equinet_data_manager.fetch_status --fetch --codes-file c.txt  # 只补指定股票
     python -m equinet_data_manager.fetch_status --report               # 只读统计
     python -m equinet_data_manager.fetch_status --verify               # 与库内停牌行对照
+
+## 分页与增量
+
+baostock 单次查询最多返回 2000 行，必须按日期游标翻页直到覆盖 `end_date` 或数据源无更多行；
+「一页返回 0 行」或「页长不足 2000」都表示数据源已耗尽，不是失败。
+`--only-missing` 只补齐已有股票的水位线之后的新日期，不再整只跳过。
 
 ## 内存与并发纪律
 
@@ -52,6 +58,7 @@
 """
 
 import argparse
+import datetime
 import os
 import sqlite3
 import sys
@@ -79,6 +86,13 @@ CHUNK = 20
 # 父进程的 imap 永远等不到这一片，整轮既不出进度也不提交，
 # 表现是 worker 满载但零进展。
 QUERY_TIMEOUT = 60
+# baostock 单次查询最多返回 2000 行。超过上限的数据必须按日期游标翻页，
+# 否则分页被截断却被当成「查完了」（实测 002099 的 stock_status 就停在 20170328、正好 2000 行）。
+PAGE_LIMIT = 2000
+# 翻页硬上限。历史上的股票最多约 6,000 个交易日，200 页（40 万行）远高于真实数据量；
+# 真撞上说明游标没有前进，必须停下而不是无限重查。
+MAX_PAGES = 200
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS stock_status (
@@ -133,6 +147,96 @@ def _to_bs_code(code: str) -> str:
     return code
 
 
+def _date_key(value) -> int:
+    """把 `'YYYY-MM-DD'` 或 `YYYYMMDD` 变成可比较的整数 `YYYYMMDD`"""
+    s = str(value).replace('-', '').strip()[:8]
+    return int(s)
+
+
+def _int_to_date(value: int) -> str:
+    """`YYYYMMDD` 整数 → `'YYYY-MM-DD'`"""
+    return f'{value // 10000}-{value // 100 % 100:02d}-{value % 100:02d}'
+
+
+def _next_date(value) -> str:
+    """日期（`'YYYY-MM-DD'` 或 `YYYYMMDD`）的次日 → `'YYYY-MM-DD'`"""
+    s = str(value).replace('-', '').strip()
+    d = datetime.date(int(s[:4]), int(s[4:6]), int(s[6:8])) + datetime.timedelta(days=1)
+    return d.isoformat()
+
+
+def _collect_pages(fetch_page, start_date, end_date,
+                   page_limit: int = PAGE_LIMIT, max_pages: int = MAX_PAGES):
+    """按日期游标翻页，直到真正覆盖 `end_date` 或数据源确认没有更多行。
+
+    `fetch_page(cursor_start)` 执行一次查询，返回 `(rows, last_date, ok)`：
+      - `rows`      本页行（顺序即数据源顺序；可为空）
+      - `last_date` 本页最大日期（`'YYYY-MM-DD'`）；空页时为 None
+      - `ok`        False = 登录失效 / 查询异常，本次查询失败
+
+    终止条件按优先级：
+      1. `ok=False`                → 查询失败，coverage='failed'（调用方计入 failed）
+      2. 本页 0 行                  → 数据源耗尽，coverage='exhausted'
+      3. 本页行数 < page_limit      → 数据源耗尽（不满一页不可能还有下一页；
+                                     退市股因此不会无限翻页），coverage='exhausted'
+      4. `last_date >= end_date`    → 已覆盖到 end_date，coverage='complete'
+      5. 页数达到 max_pages         → 游标未推进的硬护栏，coverage='page_limit'
+    否则游标推进到 `last_date` 的次日继续。
+
+    返回 `(rows, coverage, pages)`。`exhausted` 早于 `end_date` 通常是退市或没有更多
+    营业日，属正常结束，与 `complete` 一样不是失败。
+    """
+    rows = []
+    cursor = start_date
+    pages = 0
+    for pages in range(1, max_pages + 1):
+        page, last_date, ok = fetch_page(cursor)
+        if not ok:
+            return rows, 'failed', pages
+        if not page:
+            return rows, 'exhausted', pages
+        rows.extend(page)
+        if last_date is None:
+            raise ValueError('页面有行却没有最后日期，无法推进游标')
+        if _date_key(last_date) >= _date_key(end_date):
+            return rows, 'complete', pages
+        if len(page) < page_limit:
+            return rows, 'exhausted', pages
+        cursor = _next_date(last_date)
+    return rows, 'page_limit', pages
+
+
+def _plan_status_queries(all_codes, have_max, end_date, only_missing: bool = False,
+                         codes: list = None, start: str = STATUS_START):
+    """按股票水位线规划每只股票的查询起点。
+
+    `have_max` 是 `{stock_code: MAX(date)}`（整数 YYYYMMDD）；不在字典 = 库内没有该股记录。
+    - 无记录的股票：起点 = `start`
+    - 有记录的股票：起点 = `MAX(date)` 的次日；若已到 `end_date` 则跳过
+    `only_missing=False` 时退化成全量：所有股票都从 `start` 开始。
+
+    返回 `(plan, skipped_uptodate)`，plan 为 `[(code, 'YYYY-MM-DD')]`。
+    """
+    if codes is not None:
+        base = [c for c in codes if str(c).isdigit()]
+    else:
+        base = [c for c in all_codes if c.isdigit()]
+    if not only_missing:
+        return [(c, start) for c in base], 0
+
+    end_key = _date_key(end_date)
+    plan, skipped = [], 0
+    for code in base:
+        m = have_max.get(code)
+        if m is None:
+            plan.append((code, start))
+        elif m >= end_key:
+            skipped += 1
+        else:
+            plan.append((code, _next_date(m)))
+    return plan, skipped
+
+
 def _fetch_chunk(args):
     """子进程：查一小批股票的状态，**只查不写**，把行回传给父进程。
 
@@ -145,7 +249,7 @@ def _fetch_chunk(args):
     baostock 会话在长时间批量查询中途会失效（返回「用户未登录」），
     这里和 adjust_factor.py 一样内置自动重登 + 重试。
     """
-    codes, start_date, end_date = args
+    chunk, end_date = args
     import baostock as bs
 
     def do_login():
@@ -170,20 +274,14 @@ def _fetch_chunk(args):
         time.sleep(1.0)
         return do_login()
 
-    if not do_login():
-        return [], list(codes)
-
-    out, failed = [], []
-    try:
-        for code in codes:
-            if not code.isdigit():          # 跳过 __TEST__ 之类脏代码
-                continue
-            rows, done = [], False
+    def make_fetch_page(code):
+        """为一只股票构造 `fetch_page(cursor_start) → (rows, last_date, ok)`"""
+        def fetch_page(cursor_start):
             for _ in range(4):
                 try:
                     rs = bs.query_history_k_data_plus(
                         _to_bs_code(code), FETCH_FIELDS,
-                        start_date=start_date, end_date=end_date,
+                        start_date=cursor_start, end_date=end_date,
                         frequency='d', adjustflag='3')
                 except Exception as e:
                     rs, err = None, str(e)
@@ -191,34 +289,48 @@ def _fetch_chunk(args):
                     err = rs.error_msg if rs.error_code != '0' else ''
 
                 if rs is not None and rs.error_code == '0':
+                    page = []
                     while rs.next():
                         r = rs.get_row_data()
-                        rows.append((code, int(r[0].replace('-', '')),
+                        page.append((code, int(r[0].replace('-', '')),
                                      _int_or_none(r[2]), _int_or_none(r[3])))
-                    done = True
-                    break
+                    last = _int_to_date(max(r[1] for r in page)) if page else None
+                    return page, last, True
+
                 if '登录' in err or 'login' in err.lower():
                     if not do_reconnect():
-                        break
+                        return [], None, False
                 else:
-                    break
+                    return [], None, False
+            return [], None, False
+        return fetch_page
 
-            if done:
-                out.extend(rows)            # 空 rows 表示该代码确无历史，不算失败
-            else:
+    if not do_login():
+        return [], [c for c, _ in chunk], [], []
+
+    out, failed, complete, exhausted = [], [], [], []
+    try:
+        for code, start_date in chunk:
+            if not code.isdigit():          # 跳过 __TEST__ 之类脏代码
+                continue
+            rows, coverage, _ = _collect_pages(make_fetch_page(code), start_date, end_date)
+            if coverage in ('failed', 'page_limit'):
+                # page_limit 说明游标没有推进，是异常而不是「查完了」
                 failed.append(code)
+                continue
+            out.extend(rows)                # 空页表示该代码确无历史，不算失败
+            (complete if coverage == 'complete' else exhausted).append(code)
     finally:
         try:
             bs.logout()
         except Exception:
             pass
-    return out, failed
+    return out, failed, complete, exhausted
 
 
 def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
                  end_date: str = None, only_missing: bool = False,
                  codes: list = None) -> int:
-    import datetime
     if end_date is None:
         end_date = datetime.datetime.now().strftime('%Y-%m-%d')
 
@@ -226,19 +338,24 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
     con = sqlite3.connect(f'file:{db_path.replace(chr(92), "/")}?mode=ro', uri=True)
     all_codes = [r[0] for r in con.execute(
         'SELECT DISTINCT stock_code FROM stock_daily ORDER BY stock_code')]
+    have_max = {}
+    if only_missing:
+        have_max = dict(con.execute(
+            'SELECT stock_code, MAX(date) FROM stock_status GROUP BY stock_code'))
+    con.close()
+
     if codes is not None:
         # 指定子集：一轮批量采集被中断或部分失败后，只补这几只，不必重拉全市场
         codes = [c for c in codes if str(c).isdigit()]
         print(f'指定股票: {len(codes):,} 只（跳过全市场枚举）')
-    elif only_missing:
-        have = {r[0] for r in con.execute('SELECT DISTINCT stock_code FROM stock_status')}
-        codes = [c for c in all_codes if c not in have and c.isdigit()]
-        print(f'断点续拉: 全库 {len(all_codes):,} 只, 已有 {len(have):,} 只, 待补 {len(codes):,} 只')
-    else:
-        codes = [c for c in all_codes if c.isdigit()]
-    con.close()
 
-    if not codes:
+    plan, skipped = _plan_status_queries(
+        all_codes, have_max, end_date, only_missing=only_missing, codes=codes)
+    if only_missing:
+        print(f'按股票水位线续拉: 全库 {len(all_codes):,} 只, 已有记录 {len(have_max):,} 只, '
+              f'待补新日期 {len(plan):,} 只, 已到 {end_date} 跳过 {skipped:,} 只')
+
+    if not plan:
         print('没有需要拉取的股票，跳过')
         return 0
 
@@ -247,18 +364,20 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
     # 改为每个分片只清掉「本片确实抓到的股票」再插入（见下方循环），
     # 抓失败的股票保留旧数据，任何时刻表里都有可用内容。
 
-    chunks = [codes[i:i + CHUNK] for i in range(0, len(codes), CHUNK)]
-    print(f'拉取 {len(codes):,} 只股票的逐日状态（{STATUS_START} ~ {end_date}）')
+    chunks = [plan[i:i + CHUNK] for i in range(0, len(plan), CHUNK)]
+    print(f'拉取 {len(plan):,} 只股票的逐日状态（{STATUS_START} ~ {end_date}）')
     print(f'并行度={workers}，每任务 {CHUNK} 只，共 {len(chunks):,} 个任务（并行查 / 单写）')
 
     t0 = time.time()
     total_rows, all_failed = 0, []
+    n_complete = n_exhausted = 0
     con = sqlite3.connect(db_path, timeout=60)
     con.execute('PRAGMA synchronous = NORMAL')
     try:
-        tasks = [(ch, STATUS_START, end_date) for ch in chunks]
+        tasks = [(ch, end_date) for ch in chunks]
         with Pool(workers) as pool:
-            for i, (rows, failed) in enumerate(pool.imap_unordered(_fetch_chunk, tasks), 1):
+            for i, (rows, failed, complete, exhausted) in enumerate(
+                    pool.imap_unordered(_fetch_chunk, tasks), 1):
                 if rows:
                     if not only_missing:
                         # 只清本片确实抓到的股票，再插入 —— 失败的保留旧数据。
@@ -271,17 +390,18 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
                     con.executemany(INSERT_SQL, rows)
                     total_rows += len(rows)
                 all_failed.extend(failed)
+                n_complete += len(complete)
+                n_exhausted += len(exhausted)
                 if i % 25 == 0:
                     con.commit()
-                    done = min(i * CHUNK, len(codes))
-                    print(f'  进度 {done:,}/{len(codes):,}  行 {total_rows:,}  '
+                    done = min(i * CHUNK, len(plan))
+                    print(f'  进度 {done:,}/{len(plan):,}  行 {total_rows:,}  '
                           f'失败 {len(all_failed):,}  耗时 {time.time()-t0:.0f}s')
         con.commit()
 
-        # 统计与血缘登记都在**同一个写连接**上完成，再统一 commit ——
-        # 原来统计走只读连接、provenance 又自建连接单独 commit，
-        # 于是「数据已提交、血缘还是旧值」中间存在一个窗口，
-        # 崩溃时会留下新数据配旧血缘（selfcheck 据此判断新鲜度）。
+        # 统计与血缘登记都在**同一个写连接**上完成，再统一 commit：
+        # 分开提交会让「数据已提交、血缘还是旧值」之间存在一个窗口，
+        # 崩溃时留下新数据配旧血缘（selfcheck 据此判断新鲜度）。
         elapsed = time.time() - t0
         n_stock = con.execute('SELECT COUNT(DISTINCT stock_code) FROM stock_status').fetchone()[0]
         n_susp = con.execute('SELECT COUNT(*) FROM stock_status WHERE tradestatus=0').fetchone()[0]
@@ -289,13 +409,16 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
         provenance.record(db_path, key=provenance.KEY_STATUS,
                           scope=f'{n_stock} 只 / {STATUS_START}~{end_date}',
                           rows=total_rows,
-                          detail=f'停牌日 {n_susp}; ST 日 {n_st}; 失败 {len(all_failed)}',
+                          detail=(f'停牌日 {n_susp}; ST 日 {n_st}; '
+                                  f'完整 {n_complete}; 提前结束 {n_exhausted}; '
+                                  f'失败 {len(all_failed)}'),
                           con=con)
         con.commit()
     finally:
         con.close()
 
     print(f'\n耗时 {elapsed/60:.1f} 分钟  写入 {total_rows:,} 行  覆盖 {n_stock:,} 只')
+    print(f'  完整覆盖 {n_complete:,} 只 / 提前结束 {n_exhausted:,} 只（数据源无更多行，通常是退市或已无营业日）')
     print(f'  停牌日 {n_susp:,} 行    ST 日 {n_st:,} 行')
     if all_failed:
         print(f'  [!] 失败 {len(all_failed):,} 只，示例: {all_failed[:8]}')
@@ -363,7 +486,8 @@ def main():
     ap = argparse.ArgumentParser(description='逐日 tradestatus / isST 采集')
     ap.add_argument('--db', default=DEFAULT_DB)
     ap.add_argument('--fetch', action='store_true', help='拉取（全量；--only-missing 时续拉）')
-    ap.add_argument('--only-missing', action='store_true', help='只补尚无记录的股票')
+    ap.add_argument('--only-missing', action='store_true',
+                    help='按股票水位线续拉：已有记录从 MAX(date) 次日起，无记录从 STATUS_START 起')
     ap.add_argument('--report', action='store_true', help='只读统计')
     ap.add_argument('--verify', action='store_true', help='与库内停牌行对照')
     ap.add_argument('--workers', type=int, default=MAX_WORKERS)

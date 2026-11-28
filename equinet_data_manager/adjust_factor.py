@@ -38,18 +38,28 @@
 用法：
     python -m equinet_data_manager.adjust_factor --fetch --materialize   # 完整流程
     python -m equinet_data_manager.adjust_factor --fetch                 # 只拉因子表
+    python -m equinet_data_manager.adjust_factor --fetch --only-missing  # 按股票水位线续拉
+    python -m equinet_data_manager.adjust_factor --fetch --only-missing --recheck-no-event
+                                                                        # 连同「从未除权」的股票一起复核
     python -m equinet_data_manager.adjust_factor --materialize           # 只按因子填充复权列
     python -m equinet_data_manager.adjust_factor --verify                # 抽样验证
+
+## 分页与增量
+
+baostock 单次查询最多返回 2000 行，查询按日期游标翻页，直到覆盖 `end_date` 或
+数据源无更多行；「一页 0 行」或「页长不足 2000」都表示数据源已耗尽。
+`--only-missing` 只补每只股票最大除权日之后的新事件，不再整只跳过已有股票。
 """
 
 import argparse
+import datetime
 import os
 import sqlite3
-import sys
 import time
 from multiprocessing import Pool
 
 from .contract import DEFAULT_DB, MAX_WORKERS
+from .fetch_status import _collect_pages, _date_key, _int_to_date, _next_date
 
 FACTOR_START = '1990-01-01'      # 必须早于所有股票的首次除权
 ADJ_COLS = ('open_adj', 'high_adj', 'low_adj', 'close_adj', 'vwap_adj')
@@ -82,14 +92,14 @@ def _to_bs_code(code: str) -> str:
 
 
 def _fetch_worker(args):
-    """子进程：登录 baostock，拉一批股票的复权因子
+    """子进程：登录 baostock，拉一批股票的复权因子（按日期游标翻页）
 
     实测 baostock 会话会在长时间批量查询中途失效（返回「用户未登录」），
-    因此每条查询失败时自动重登并重试。
+    因此每次查询失败时自动重登并重试。
     """
-    db_path, codes, end_date = args
+    chunk, end_date = args
     import baostock as bs
-    out = []
+    out, errs, complete, exhausted = [], [], [], []
 
     def do_login():
         for attempt in range(3):
@@ -110,20 +120,13 @@ def _fetch_worker(args):
         time.sleep(1.0)
         return do_login()
 
-    if not do_login():
-        return [(-1, 'login failed')]
-
-    try:
-        for code in codes:
-            if not code.isdigit():          # 跳过 __TEST__ 之类的脏代码
-                continue
-            bs_code = _to_bs_code(code)
-
-            rows_local, done = [], False
-            for attempt in range(4):
+    def make_fetch_page(code, bs_code):
+        """为一只股票构造 `fetch_page(cursor_start) → (rows, last_date, ok)`"""
+        def fetch_page(cursor_start):
+            for _ in range(4):
                 try:
                     rs = bs.query_adjust_factor(code=bs_code,
-                                                start_date=FACTOR_START,
+                                                start_date=cursor_start,
                                                 end_date=end_date)
                 except Exception as e:
                     rs = None
@@ -132,82 +135,152 @@ def _fetch_worker(args):
                     err = rs.error_msg if rs.error_code != '0' else ''
 
                 if rs is not None and rs.error_code == '0':
+                    page = []
                     while rs.next():
                         r = rs.get_row_data()
-                        d = int(str(r[1]).replace('-', ''))
-                        rows_local.append((code, d, float(r[2]), float(r[3])))
-                    done = True
-                    break
+                        page.append((code, int(str(r[1]).replace('-', '')),
+                                     float(r[2]), float(r[3])))
+                    last = _int_to_date(max(r[1] for r in page)) if page else None
+                    return page, last, True
 
                 if '登录' in err or 'login' in err.lower():
                     if not do_reconnect():
-                        break
+                        return [], None, False
                 else:
-                    break
+                    return [], None, False
+            return [], None, False
+        return fetch_page
 
-            if done:
-                if rows_local:
-                    out.extend(rows_local)
-                else:
-                    out.append((code, -1, 1.0, 1.0))     # 无除权 → 恒定 1.0
-            else:
-                out.append((-2, f'{code} failed: {err}'))
+    if not do_login():
+        return [], [('(全部)', 'login failed')], 0, 0
+
+    try:
+        for code, start_date in chunk:
+            if not code.isdigit():          # 跳过 __TEST__ 之类的脏代码
+                continue
+            rows, coverage, _ = _collect_pages(
+                make_fetch_page(code, _to_bs_code(code)), start_date, end_date)
+            if coverage in ('failed', 'page_limit'):
+                errs.append((code, '查询失败' if coverage == 'failed' else '翻页达到硬上限'))
+                continue
+            (complete if coverage == 'complete' else exhausted).append(code)
+            if rows:
+                out.extend(rows)
+            elif start_date == FACTOR_START:
+                # 全历史区间内一条事件都没有 → 该股从未除权，记占位行。
+                # 增量起点晚于 FACTOR_START 时为空只说明「没有新事件」，不能写占位。
+                out.append((code, -1, 1.0, 1.0))
     finally:
         try:
             bs.logout()
         except Exception:
             pass
-    return out
+    return out, errs, complete, exhausted
 
 
-def fetch_factors(db_path, workers=MAX_WORKERS, end_date=None, only_missing=False):
+def _plan_factor_queries(all_codes, event_max, end_date, only_missing: bool = False,
+                         recheck_no_event: bool = False, start: str = FACTOR_START):
+    """按股票水位线规划每只股票复权因子的查询起点。
+
+    `event_max` 是 `{stock_code: MAX(divid_operate_date)}`：
+    - 不在字典 = 库内没有该股记录 → 从 `start` 全历史查
+    - `> 0` = 已有真实除权事件 → 起点为最大事件日的次日（已到 `end_date` 则跳过）
+    - `-1` = 只有「从未除权」占位行 → 默认跳过（全量复核很贵）；
+      传 `recheck_no_event=True` 时从 `start` 重新查一遍
+    `only_missing=False` 时退化成全量：所有股票都从 `start` 开始。
+
+    返回 `(plan, skipped_no_event, skipped_uptodate)`，plan 为 `[(code, 'YYYY-MM-DD')]`。
+    """
+    base = [c for c in all_codes if c.isdigit()]
+    if not only_missing:
+        return [(c, start) for c in base], 0, 0
+
+    end_key = _date_key(end_date)
+    plan, n_no_event, n_uptodate = [], 0, 0
+    for code in base:
+        m = event_max.get(code)
+        if m is None:
+            plan.append((code, start))
+        elif m < 0:
+            if recheck_no_event:
+                plan.append((code, start))
+            else:
+                n_no_event += 1
+        else:
+            nxt = _next_date(m)
+            if _date_key(nxt) > end_key:
+                n_uptodate += 1
+            else:
+                plan.append((code, nxt))
+    return plan, n_no_event, n_uptodate
+
+
+def fetch_factors(db_path, workers=MAX_WORKERS, end_date=None, only_missing=False,
+                  recheck_no_event=False):
     """拉取全市场复权因子，写入 adjust_factor 表
 
     Args:
-        only_missing: True 时只补拉 adjust_factor 表里尚无记录的股票（断点续拉），
-                      已拉到的数据保留不删；False 时先清空整表再全量重拉。
+        only_missing: True 时按股票水位线续拉：已有真实事件的股票从最大事件日的次日
+                      开始查；只有占位行的股票默认跳过（`recheck_no_event` 才全量复核）；
+                      没有任何记录的股票从 FACTOR_START 全历史查。
+                      False 时所有股票从 FACTOR_START 全量重拉。
+        recheck_no_event: 仅 `only_missing=True` 时生效，让「从未除权」的股票也从
+                      FACTOR_START 重新查一遍（验证它们现在是否已有新事件）。
     """
-    import datetime
     if end_date is None:
         end_date = datetime.datetime.now().strftime('%Y-%m-%d')
 
     con = sqlite3.connect(f'file:{db_path.replace(chr(92), "/")}?mode=ro', uri=True)
     all_codes = [r[0] for r in con.execute(
         'SELECT DISTINCT stock_code FROM stock_daily ORDER BY stock_code')]
-    if only_missing:
-        try:
-            have = {r[0] for r in con.execute('SELECT DISTINCT stock_code FROM adjust_factor')}
-        except sqlite3.OperationalError:
-            have = set()
-        codes = [c for c in all_codes if c not in have and c.isdigit()]
-        print(f'断点续拉: 全库 {len(all_codes):,} 只, 已有 {len(have):,} 只, 待补 {len(codes):,} 只')
-    else:
-        codes = [c for c in all_codes if c.isdigit()]
+    try:
+        event_max = dict(con.execute(
+            'SELECT stock_code, MAX(divid_operate_date) FROM adjust_factor '
+            'GROUP BY stock_code'))
+    except sqlite3.OperationalError:
+        event_max = {}
     con.close()
 
-    if not codes:
+    plan, n_no_event, n_uptodate = _plan_factor_queries(
+        all_codes, event_max, end_date, only_missing=only_missing,
+        recheck_no_event=recheck_no_event)
+    if only_missing:
+        print(f'按股票水位线续拉: 全库 {len(all_codes):,} 只, '
+              f'待补新事件 {len(plan):,} 只, 无事件跳过 {n_no_event:,} 只, '
+              f'已到 {end_date} 跳过 {n_uptodate:,} 只')
+
+    if not plan:
         print('没有需要拉取的股票，跳过')
         return 0
 
-    print(f'拉取 {len(codes):,} 只股票的复权因子（start={FACTOR_START}, end={end_date}）')
+    print(f'拉取 {len(plan):,} 只股票的复权因子（end={end_date}，起点按股票水位线）')
     print(f'并行进程数={workers}')
 
     # 分片
-    chunks = [codes[i::workers] for i in range(workers)]
-    tasks = [(db_path, ch, end_date) for ch in chunks if ch]
+    chunks = [plan[i::workers] for i in range(workers)]
+    tasks = [(ch, end_date) for ch in chunks if ch]
 
     t0 = time.time()
     rows, errs = [], []
+    n_complete = n_exhausted = 0
     with Pool(workers) as pool:
-        for i, res in enumerate(pool.imap_unordered(_fetch_worker, tasks), 1):
-            for item in res:
-                if len(item) == 4:
-                    rows.append(item)
-                else:
-                    errs.append(item)
+        for i, (events, errors, complete, exhausted) in enumerate(
+                pool.imap_unordered(_fetch_worker, tasks), 1):
+            rows.extend(events)
+            errs.extend(errors)
+            n_complete += len(complete)
+            n_exhausted += len(exhausted)
             print(f'  完成分片 {i}/{len(tasks)}  累计事件 {len(rows):,}  错误 {len(errs):,}')
 
+    if only_missing:
+        # 增量起点晚于 FACTOR_START 时，空页只说明「没有新事件」——
+        # 占位行只属于在全历史区间内一条事件都没查到的股票。
+        event_codes = {c for c, m in event_max.items() if m > 0}
+        rows = [r for r in rows if not (r[1] == -1 and r[0] in event_codes)]
+
     print(f'\n耗时 {time.time()-t0:.1f}s  抓到事件 {len(rows):,} 条  错误 {len(errs):,}')
+    print(f'  完整覆盖 {n_complete:,} 只 / 提前结束 {n_exhausted:,} 只'
+          f'（复权事件通常远早于 {end_date}，属正常）')
     if errs:
         print('  错误样本:', errs[:5])
         if not only_missing:
@@ -222,11 +295,8 @@ def fetch_factors(db_path, workers=MAX_WORKERS, end_date=None, only_missing=Fals
     con.executescript(SCHEMA_SQL)
     if not only_missing:
         # 只清掉**本轮确实抓到的股票**，失败的保留旧因子。
-        #
-        # 原来这里是 `DELETE FROM adjust_factor`（整表清空）。那意味着只要有一个分片
-        # 成功、其余全失败，本轮没抓到的股票其历史因子会被一并删除且不会补回 ——
-        # 而 `if not rows` 那道守卫只在「一条都没抓到」时才生效。
-        # 后果是 close_adj 大面积变 NULL，下游 compute_features_for_stock 直接抛
+        # 整表清空会让「一个分片成功、其余全失败」时，没抓到的股票历史因子被一并删除
+        # 且不会补回，close_adj 大面积变 NULL，下游 compute_features_for_stock 直接抛
         # FeatureBasisMissing，整条特征链断掉。
         fetched_codes = sorted({r[0] for r in rows})
         for j in range(0, len(fetched_codes), 900):     # 900 < SQLite 变量数上限
@@ -399,7 +469,9 @@ def main():
     ap.add_argument('--db', default=DEFAULT_DB)
     ap.add_argument('--fetch', action='store_true', help='拉取全市场因子')
     ap.add_argument('--only-missing', action='store_true',
-                    help='断点续拉：只补 adjust_factor 表里尚无记录的股票')
+                    help='按股票水位线续拉：已有事件从最大事件日次日起查')
+    ap.add_argument('--recheck-no-event', action='store_true',
+                    help='配合 --only-missing：对只有「无除权」占位行的股票也从 1990-01-01 全量复核')
     ap.add_argument('--materialize', action='store_true', help='按因子填充复权列')
     ap.add_argument('--verify', action='store_true', help='抽样验证')
     ap.add_argument('--workers', type=int, default=MAX_WORKERS,
@@ -415,7 +487,8 @@ def main():
         print('=' * 60)
         print('步骤 1/3  拉取复权因子')
         print('=' * 60)
-        fetch_factors(db_path, workers=args.workers, only_missing=args.only_missing)
+        fetch_factors(db_path, workers=args.workers, only_missing=args.only_missing,
+                      recheck_no_event=args.recheck_no_event)
 
     if args.materialize:
         print('\n' + '=' * 60)

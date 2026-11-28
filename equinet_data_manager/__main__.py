@@ -33,6 +33,7 @@ def print_header():
     print(" 9. 系统自检      (不变量断言)")
     print("10. 更新大盘指数  (index_daily：上证/深证/沪深300 等)")
     print("11. 退出")
+    print("12. 采集复权因子  (除权事件因子，按股票水位线续拉)")
     print("=" * 56)
 
 
@@ -223,7 +224,7 @@ def handle_fetch_status(db: DatabaseManager):
     print("PIT 池排除「当时是 ST」的股票靠它；判定库里零成交行是停牌还是噪声也靠它。")
     print("全市场约 2,000 万行，4 进程约 30-50 分钟。中断后可断点续拉。")
 
-    only_missing = input("只补缺失的股票（断点续拉）？(y/N): ").strip().lower() == 'y'
+    only_missing = input("按股票水位线续拉（只补已有股票的新日期）？(y/N): ").strip().lower() == 'y'
     argv = ['fetch_status', '--db', db.db_path, '--fetch',
             '--workers', str(_ask_workers())]
     if only_missing:
@@ -231,6 +232,28 @@ def handle_fetch_status(db: DatabaseManager):
 
     from . import fetch_status
     _run_with_argv(fetch_status, argv)
+
+
+def handle_adjust_factor(db: DatabaseManager):
+    """采集后复权因子（除权事件）"""
+    print("\n--- 采集复权因子 ---")
+    print("按除权事件记录每只股票的后复权因子；新的除权事件没进库，")
+    print("复权价就会把「除权缺口」当成真实下跌。")
+
+    only_missing = input("按股票水位线续拉（只补最大除权日之后的新事件）？(y/N): ").strip().lower() == 'y'
+    recheck = False
+    if only_missing:
+        recheck = input("对「从未除权」的股票也全量复核（较慢）？(y/N): ").strip().lower() == 'y'
+
+    argv = ['adjust_factor', '--db', db.db_path, '--fetch',
+            '--workers', str(_ask_workers())]
+    if only_missing:
+        argv.append('--only-missing')
+    if recheck:
+        argv.append('--recheck-no-event')
+
+    from . import adjust_factor
+    _run_with_argv(adjust_factor, argv)
 
 
 def handle_selfcheck(db: DatabaseManager):
@@ -295,7 +318,7 @@ def main():
     try:
         while True:
             print_header()
-            choice = input("请选择 [0-11]: ").strip()
+            choice = input("请选择 [0-12]: ").strip()
 
             if choice == '0':
                 handle_sql(db)
@@ -322,6 +345,8 @@ def main():
             elif choice == '11':
                 print("退出")
                 break
+            elif choice == '12':
+                handle_adjust_factor(db)
             else:
                 print("无效选择，请重试")
 
