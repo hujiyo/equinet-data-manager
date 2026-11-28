@@ -32,6 +32,7 @@ ST 判定来自 `stock_status.is_st`（逐日外部事实，见 fetch_status.py�
 用法：
     python -m equinet_data_manager.pit_pool --write
     python -m equinet_data_manager.pit_pool --min-run-days 60 --write
+    python -m equinet_data_manager.pit_pool --write --force   # 显式写入不完整的池
 """
 
 import argparse
@@ -68,6 +69,10 @@ CREATE INDEX IF NOT EXISTS idx_membership_span ON pool_membership (start_date, e
 MC_ROLL_WINDOW = 21
 MC_FFILL_LIMIT = 250          # 停牌最多回填 250 个交易日
 MC_SANITY_MAX = 5e12          # 5 万亿，超过视为估算失败
+
+# 因无逐日状态被保守丢弃的股票占比上限。超过它说明 ST 过滤已经不可信：
+# 池里缺的可能恰恰是当时是 ST 的那部分股票，而这正是 PIT 池要修正的偏差。
+NO_STATUS_MAX_RATIO = 0.01
 
 
 def _pit_one(args):
@@ -164,6 +169,8 @@ def main():
     ap = argparse.ArgumentParser(description='生成 Point-in-Time 股票池')
     ap.add_argument('--db', default=DEFAULT_DB)
     ap.add_argument('--write', action='store_true')
+    ap.add_argument('--force', action='store_true',
+                    help='池不完整时仍写入（显式兜底：写库并登记，detail 标记「不完整」）')
     ap.add_argument('--min-run-days', type=int, default=60,
                     help='连续满足条件不足该天数的片段丢弃（默认 60）')
     ap.add_argument('--workers', type=int, default=MAX_WORKERS,
@@ -218,6 +225,18 @@ def main():
     if errs:
         print(f'[!] 出错 {len(errs)} 只，示例: {errs[:3]}')
 
+    # --- 池完整性判定：失败不能只看退出码为 0 ---
+    # 计算出错 = 那只股票的区间根本算不出来；无状态丢弃 = 那只股票因为缺 ST
+    # 事实被保守排除。两者都让池缺块，而缺块正是 PIT 池要修正的偏差本身。
+    incomplete_reasons = []
+    if errs:
+        incomplete_reasons.append(f'计算出错 {len(errs)} 只')
+    ratio = len(no_status) / max(len(codes), 1)
+    if ratio > NO_STATUS_MAX_RATIO:
+        incomplete_reasons.append(
+            f'无逐日状态被丢弃 {len(no_status)} 只'
+            f'（{ratio * 100:.2f}% > {NO_STATUS_MAX_RATIO * 100:.0f}%）')
+
     # --- 与旧池对比：这是偏差的量化（注意口径差异，见下方说明） ---
     con = sqlite3.connect(f'file:{db_path.replace(chr(92), "/")}?mode=ro', uri=True)
     old = {r[0] for r in con.execute(
@@ -238,7 +257,27 @@ def main():
           f'{len(only_new)-len(delisted):,} 只')
     print(f'  仅旧池有(PIT 下从未符合条件): {len(old - new):,} 只')
 
+    if incomplete_reasons:
+        print('\n✗ PIT 池不完整：' + '；'.join(incomplete_reasons))
+        if errs:
+            print(f'  计算出错示例: {errs[:3]}')
+        if no_status:
+            print(f'  无状态丢弃示例: {no_status[:5]}')
+
+    # 失败默认拒绝写入：旧池保持原样、不写新行、不登记 fresh，退出码 1。
+    # --force 是唯一允许的兜底，且必须显式给出、写进 detail 让血缘可见。
+    if incomplete_reasons and not (args.write and args.force):
+        if args.write:
+            print('✗ 默认拒绝写入：旧池未改动、未登记 fresh。'
+                  '确需写入不完整的池请显式加 --force。')
+        else:
+            print('\n(未写入。加 --write 持久化 pool_membership)')
+        sys.exit(1)
+
     if args.write:
+        forced = bool(incomplete_reasons)
+        if forced:
+            print('\n⚠ 已用 --force 写入不完整的池')
         con = sqlite3.connect(db_path)
         try:
             con.executescript(SCHEMA_SQL)
@@ -247,10 +286,13 @@ def main():
                 'INSERT OR REPLACE INTO pool_membership '
                 '(stock_code, start_date, end_date, market_cap_median, reason) VALUES (?,?,?,?,?)',
                 rows)
-            provenance.record(key=provenance.KEY_POOL_PIT, scope=f'scope=all, {len(codes)} 只候选',
-                              rows=len(rows),
-                              detail=f'入池 {len(new)} 只; 无状态丢弃 {len(no_status)}; 出错 {len(errs)}',
-                              con=con)
+            detail = (f'入池股票={len(new)}只 区间={len(rows)}个 '
+                      f'无状态丢弃={len(no_status)}只 出错={len(errs)}只')
+            if forced:
+                detail += ' 不完整(--force)'
+            provenance.record(key=provenance.KEY_POOL_PIT,
+                              scope=f'scope=all, {len(codes)} 只候选',
+                              rows=len(rows), detail=detail, con=con)
             con.commit()
         finally:
             con.close()

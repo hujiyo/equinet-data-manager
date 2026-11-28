@@ -14,6 +14,7 @@ import sys
 import os
 import json
 import datetime
+import sqlite3
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import List, Optional, Tuple
@@ -60,6 +61,26 @@ def _print_stock_list(title: str, codes: List[str], limit: int = 20) -> None:
     if len(codes) > limit:
         text += '...'
     print(title + text)
+
+
+def _count_daily_rows(db_path: str, codes: List[str], batch: int = 900) -> int:
+    """这些股票在 stock_daily 里的实际行数之和（900 一批，避免 IN 变量上限）。
+
+    provenance 的 `rows` 只记数据行数：自愈补的是这些股票的全部历史行
+    （复权列物化、特征重算都逐行覆盖），而不是股票数。
+    """
+    total = 0
+    con = sqlite3.connect(f'file:{db_path.replace(chr(92), "/")}?mode=ro', uri=True)
+    try:
+        for i in range(0, len(codes), batch):
+            chunk = codes[i:i + batch]
+            placeholders = ','.join('?' * len(chunk))
+            total += con.execute(
+                f'SELECT COUNT(*) FROM stock_daily WHERE stock_code IN ({placeholders})',
+                chunk).fetchone()[0]
+    finally:
+        con.close()
+    return int(total)
 
 
 # 基准列（后复权）尚未物化、需要在**本轮结束时统一自愈**的股票。
@@ -376,13 +397,17 @@ class StockDataUpdater:
         else:
             print(f'✓ {len(codes)} 只已补齐复权列并重算特征')
 
+        rows = _count_daily_rows(self.db.db_path, codes)
+        detail = f'stocks={len(codes)}只'
         provenance.record(self.db.db_path, key=provenance.KEY_ADJUST,
-                          scope=f'{len(codes)} 只（更新流程内自愈）', rows=len(codes))
+                          scope=f'{len(codes)}只（更新流程内自愈）', rows=rows,
+                          detail=detail)
         # 本轮有重算失败或其它特征计算失败（_feature_failed）时都不登记 KEY_FEATURES：
         # 特征没算全却给 fresh 会让 selfcheck 误报绿灯。
         if not failed and not self._feature_failed:
             provenance.record(self.db.db_path, key=provenance.KEY_FEATURES,
-                              scope=f'{len(codes)} 只（更新流程内自愈）', rows=len(codes))
+                              scope=f'{len(codes)}只（更新流程内自愈）', rows=rows,
+                              detail=detail)
 
     def update_all_stocks(self, mode: str = 'incremental',
                           stock_codes: List[str] = None) -> dict:

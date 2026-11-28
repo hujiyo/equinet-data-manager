@@ -19,7 +19,7 @@
 |---|---|
 | `scope` | 覆盖范围（`selected` / `all` / `pit` / 具体股票数） |
 | `source_max_date` | 生成时源数据（`stock_daily`）的最新日期 —— **新鲜度的时钟** |
-| `rows` | 覆盖行数 |
+| `rows` | 本次写入/更新的**数据行数**（不含股票数、区间数等计数） |
 | `generated_at` | 生成时间 |
 
 新鲜度判据很直接：**源数据的最新日期 > 派生状态生成时看到的源数据最新日期，
@@ -120,6 +120,12 @@ def record(db_path: str = DEFAULT_DB,
            detail: Optional[str] = None,
            con: Optional[sqlite3.Connection] = None) -> dict:
     """登记/更新一份派生状态。传 con 时复用已有连接（便于放进调用方事务）。
+
+    单位契约：
+        `rows` **只表示本次写入/更新的数据行数** —— 表里真正落了多少行。
+        股票数、区间数、扫描只数等**不是**行数的计数一律放 `scope` 或 `detail`，
+        并带上单位（`N只` / `N个区间` / `N行`）。`rows` 与这些计数混用会让
+        血缘无法回答「这份派生状态覆盖了多少行」，也无法判断它是否完整。
 
     `source_max_date` 取登记时刻的 `stock_daily` 最新日期 —— 不需要调用方计算，
     避免「忘了传」导致登记了一个假的新鲜度。
