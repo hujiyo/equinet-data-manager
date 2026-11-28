@@ -103,7 +103,7 @@ def handle_update(db: DatabaseManager):
     updater = create_updater(db, data_source, enable_backup)
     summary = updater.update_all_stocks(mode, stock_codes)
     if summary and (summary.get('failed') or summary.get('partial_gate')
-                    or summary.get('error')):
+                    or summary.get('feature_failed') or summary.get('error')):
         return 1
     return 0
 
@@ -336,9 +336,8 @@ def main():
             if choice == '0':
                 handle_sql(db)
             elif choice == '1':
-                # 退出码是会话内累计的最大值（粘住）：本轮 update 返回 1 后，
-                # 即使后续操作正常，进程最终仍以 1 退出，直到下次 update 前不重置。
-                # 其它 handler 返回 None，按 0 处理。
+                # 退出码取会话内累计最大值，只增不减：下一次 update 成功也不会重置，
+                # 本轮出现过失败则进程最终以 1 退出。其它 handler 返回 None，按 0 处理。
                 exit_code = max(exit_code, handle_update(db) or 0)
             elif choice == '2':
                 handle_select(db)

@@ -378,7 +378,9 @@ class StockDataUpdater:
 
         provenance.record(self.db.db_path, key=provenance.KEY_ADJUST,
                           scope=f'{len(codes)} 只（更新流程内自愈）', rows=len(codes))
-        if not failed:
+        # 本轮有重算失败或其它特征计算失败（_feature_failed）时都不登记 KEY_FEATURES：
+        # 特征没算全却给 fresh 会让 selfcheck 误报绿灯。
+        if not failed and not self._feature_failed:
             provenance.record(self.db.db_path, key=provenance.KEY_FEATURES,
                               scope=f'{len(codes)} 只（更新流程内自愈）', rows=len(codes))
 
@@ -593,7 +595,8 @@ class StockDataUpdater:
                                           f'current={counts["current"]}只 '
                                           f'no_new_data={counts["no_new_data"]}只 '
                                           f'partial={counts["partial_gate"]}只 '
-                                          f'failed={len(failed_stocks)}只; '
+                                          f'failed={len(failed_stocks)}只 '
+                                          f'feature_failed={len(self._feature_failed)}只; '
                                           f'rows={rows_written_total}行'))
 
             print("*" * 32 + " 更新完成统计 " + "*" * 32)
