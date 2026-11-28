@@ -117,10 +117,10 @@ def _freshness_findings(db_path: str, meta: dict) -> List[Finding]:
     两个事实来源（都是元数据，不扫大表）：
     1. 该 key 的 `source_max_date` 与当前 `stock_daily.max(date)` 比较 —— 过期；
     2. `provenance.DEPENDENCIES` 声明的上游 key 的 `source_max_date` 与该 key 的
-       `source_max_date` 比较 —— 下游是在上游还没覆盖到那段数据时算出来的，
-       它用到的上游状态比它声称的范围旧。
+       `source_max_date` 比较 —— 下游是在上游还没覆盖到那段数据时算出来的。
 
-    上游从未登记时无从比较（缺哪一步会由各自的 key 报出），这里不猜。
+    「从未登记」也必须是可见结论（warn），不能静默放行：例如指数更新逐只校验失败时
+    会刻意不登记 `index_daily.ingest`，此时它保持缺登记才是正确状态。
     """
     report = provenance.staleness_report(db_path)
     out: List[Finding] = []
@@ -131,6 +131,9 @@ def _freshness_findings(db_path: str, meta: dict) -> List[Finding]:
                                f'{key} 已过期：生成时源数据到 {st["seen_source_max_date"]}，'
                                f'现在到 {st["current_source_max_date"]}'
                                f'（生成于 {st["generated_at"]}）'))
+        elif st['state'] == 'missing':
+            out.append(Finding('新鲜度', 'warn',
+                               f'{key} 从未登记 provenance —— 无法判断它是否覆盖到当前源数据'))
     for key, upstreams in provenance.DEPENDENCIES.items():
         info = meta.get(key)
         if not info:
@@ -138,7 +141,9 @@ def _freshness_findings(db_path: str, meta: dict) -> List[Finding]:
         seen_key = info.get('source_max_date') or 0
         for up in upstreams:
             up_info = meta.get(up)
-            if not up_info:
+            if not up_info or up_info.get('source_max_date') is None:
+                out.append(Finding('新鲜度依赖', PROVENANCE_STALE_LEVEL[key],
+                                   f'{key} 的上游 {up} 从未登记 provenance，无法核对上下游时钟'))
                 continue
             seen_up = up_info.get('source_max_date') or 0
             if seen_up < seen_key:
@@ -279,6 +284,14 @@ def run_fast(db_path: str = DEFAULT_DB) -> List[Finding]:
                 out.append(Finding('池覆盖', 'error',
                                    f'{len(missing):,}/{len(universe):,} 只池内股票未被本次审计扫描 '
                                    f'（示例 {sorted(missing)[:5]}）—— 它们没有质量筛查却会进训练集'))
+            # 扫描失败的股票也写进了台账（status='error'），只按「行存在」计数会把
+            # 「扫了但失败」当成「已覆盖」。老台账没有 status 列 / 历史行 status 为 NULL
+            # 都按成功处理（那些是 status 列引入前的产出）。
+            n_scan_error = _q_opt(con, "SELECT COUNT(*) FROM audit_scan WHERE status='error'")
+            if n_scan_error:
+                out.append(Finding('池覆盖', 'error',
+                                   f'{n_scan_error:,} 只股票本次审计扫描失败'
+                                   f'（异常见 audit_scan.detail）—— 审计结论不完整'))
 
     # --- 不变量 4：新鲜度（按 key 分级；上游登记也要覆盖下游的时钟） ---
     out.extend(_freshness_findings(db_path, meta))

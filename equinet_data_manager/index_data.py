@@ -240,7 +240,10 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
         else:
             print('[清理] --full：库里没有不在当前清单内的指数代码')
 
-    ok, problems = validate_indices(db, requested)
+    # 校验「清理后仍保留的代码」：库里所有指数行 + 本轮请求的代码。
+    # 只校验 requested 会让 --full --codes 保留下的其它过期指数白白绿灯。
+    validate_codes = sorted(set(db.get_index_codes()) | set(requested))
+    ok, problems = validate_indices(db, validate_codes)
     if problems:
         print(f'[校验] 缺失或过期 {len(problems)} 只：')
         for p in problems:
@@ -249,12 +252,18 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
         print(f'[校验] 通过 {ok} 只：行数>0、日期不重复、最新日期在 '
               f'{INDEX_MAX_LAG_TRADING_DAYS} 个交易日窗口内')
 
-    # detail 必须写出「有几只通过 / 有几只缺失或过期」；rows 只记实际写入行数
-    # （源端返回行会被门禁剔除、重复日期会被 upsert 合并，都不是写入量）。
-    provenance.record(db.db_path, key=provenance.KEY_INDEX,
-                      scope=f'{ok} 只指数' + ('（全量重拉）' if full else ''),
-                      rows=rows_written,
-                      detail=f'ok={ok} 只 / 缺失或过期 {len(problems)} 只')
+    # 只有「拉取无失败 + 逐只校验全过」才登记新鲜度：任何一只缺失/过期时登记
+    # fresh 会让训练门禁把不完整的指数表当成可用数据。
+    if not failed and not problems:
+        # rows 只记实际写入行数（源端返回行会被门禁剔除、重复日期会被 upsert 合并）。
+        provenance.record(db.db_path, key=provenance.KEY_INDEX,
+                          scope=f'{ok} 只指数' + ('（全量重拉）' if full else ''),
+                          rows=rows_written,
+                          detail=f'ok={ok} 只 / 缺失或过期 0 只')
+    else:
+        print(f'[provenance] 未登记 {provenance.KEY_INDEX}：'
+              f'ok={ok} 只 / 缺失或过期 {len(problems)} 只'
+              f' / 拉取失败 {len(failed)} 只')
     return {'ok': ok, 'failed': failed, 'rows': rows_written, 'problems': problems}
 
 
