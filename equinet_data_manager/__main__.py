@@ -336,7 +336,9 @@ def main():
             if choice == '0':
                 handle_sql(db)
             elif choice == '1':
-                # 只有 update 返回退出码；其它 handler 返回 None，按 0 处理。
+                # 退出码是会话内累计的最大值（粘住）：本轮 update 返回 1 后，
+                # 即使后续操作正常，进程最终仍以 1 退出，直到下次 update 前不重置。
+                # 其它 handler 返回 None，按 0 处理。
                 exit_code = max(exit_code, handle_update(db) or 0)
             elif choice == '2':
                 handle_select(db)
