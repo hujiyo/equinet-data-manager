@@ -176,13 +176,13 @@ def _collect_pages(fetch_page, start_date, end_date,
       - `last_date` 本页最大日期（`'YYYY-MM-DD'`）；空页时为 None
       - `ok`        False = 登录失效 / 查询异常，本次查询失败
 
-    终止条件按优先级：
+    终止条件按优先级（与实现顺序一致：覆盖 `end_date` 的先判，再看是否不满一页）：
       1. `ok=False`                → 查询失败，coverage='failed'；
                                      此时 rows 是已抓到的**不完整**部分页，调用方必须丢弃
       2. 本页 0 行                  → 数据源耗尽，coverage='exhausted'
-      3. 本页行数 < page_limit      → 数据源真耗尽（数据源只会给出 2000 的整数倍，
-                                     不满一页说明后面确实没有行），coverage='exhausted'
-      4. `last_date >= end_date`    → 已覆盖到 end_date，coverage='complete'
+      3. `last_date >= end_date`    → 已覆盖到 end_date，coverage='complete'
+      4. 本页行数 < page_limit      → 数据源真耗尽（内部翻页失败时才会停在 2000 的
+                                     整数倍；不满一页说明后面确实没有行），coverage='exhausted'
       5. 页数达到 max_pages         → 游标未推进的硬护栏，coverage='page_limit'
     否则游标推进到 `last_date` 的次日继续。
 

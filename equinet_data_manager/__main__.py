@@ -255,8 +255,11 @@ def handle_adjust_factor(db: DatabaseManager):
     if materialize:
         argv.append('--materialize')
 
-    print("本次只更新事件表；未物化的话复权价不会变，需再跑 "
-          "adjust_factor --materialize 或菜单 1。")
+    if materialize:
+        print("本次先更新事件表，随后物化复权列。")
+    else:
+        print("本次只更新事件表；未物化的话复权价不会变，需再跑 "
+              "adjust_factor --materialize 或菜单 1。")
     from . import adjust_factor
     _run_with_argv(adjust_factor, argv)
 
