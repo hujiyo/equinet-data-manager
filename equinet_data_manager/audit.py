@@ -9,7 +9,9 @@
 
 产出写两张台账：`data_issues`（逐条真实问题：股票 / 日期 / 类型 / 详情）与
 `audit_scan`（逐股扫描状态：成功 / 扫描失败及异常文本）。扫描失败的股票只进
-台账，不进 `data_issues`，并让命令以非零码退出 —— 不完整的审计不能报成绿灯。
+`audit_scan`，不写 `data_issues`，它旧的 `data_issues` 行会保留下来；本轮只清
+「成功扫描股票」的旧行。有扫描失败时不登记 `data_issues` 的 provenance fresh，
+并让命令以非零码退出 —— 不完整的审计不能报成绿灯。
 
 ## 为什么不再有 sample_exclusion
 
@@ -216,7 +218,6 @@ def persist(db_path: str, all_issues, stats, scope: str) -> dict:
         con.execute('PRAGMA synchronous = NORMAL')
         # DELETE 只在确保新列存在后发生（同一事务里 ALTER 也可回滚）
         _ensure_scan_columns(con)
-        con.execute('DELETE FROM data_issues')
         con.execute('DELETE FROM audit_scan')
 
         n_iss = 0
@@ -224,20 +225,24 @@ def persist(db_path: str, all_issues, stats, scope: str) -> dict:
         scan_rows = []
         for code, issues in all_issues.items():
             scan_error = next((i for i in issues if i.issue_type == SCAN_ERROR_TYPE), None)
-            rows = [i.as_row() for i in issues if i.issue_type != SCAN_ERROR_TYPE]
+            if scan_error is not None:
+                # 扫描失败的股票：台账记「扫过但失败」。**不动它旧的 data_issues 行** ——
+                # 整表先删会让失败股票的历史问题消失，失败的结论看起来比实际更干净。
+                n_failed += 1
+                scan_rows.append((code, stats['rows_by_stock'].get(code, 0), 0,
+                                  'error', scan_error.detail))
+                continue
+            # 成功扫描的股票先清旧行再写新结论（同一事务）；失败股票从不进入这里。
+            con.execute('DELETE FROM data_issues WHERE stock_code=?', (code,))
+            rows = [i.as_row() for i in issues]
             if rows:
                 con.executemany(
                     'INSERT OR REPLACE INTO data_issues '
                     '(stock_code, date, issue_type, detail) VALUES (?,?,?,?)', rows)
                 n_iss += len(rows)
-            if scan_error is not None:
-                # 台账记「扫过」，并记清是成功还是失败 —— 干净股票也要留下被扫过的证据
-                n_failed += 1
-                scan_rows.append((code, stats['rows_by_stock'].get(code, 0), 0,
-                                  'error', scan_error.detail))
-            else:
-                scan_rows.append((code, stats['rows_by_stock'].get(code, 0), len(rows),
-                                  'ok', None))
+            scan_rows.append((code, stats['rows_by_stock'].get(code, 0), len(rows),
+                              'ok', None))
+
         con.executemany(
             'INSERT OR REPLACE INTO audit_scan '
             '(stock_code, n_rows, n_issues, status, detail) VALUES (?,?,?,?,?)',
@@ -250,10 +255,15 @@ def persist(db_path: str, all_issues, stats, scope: str) -> dict:
         parts.append(f'scan_error={n_failed}只')
         detail = '; '.join(parts)
 
-        # 与上面同一事务登记：不可能出现「表写了但没登记」的中间态
-        provenance.record(key=provenance.KEY_ISSUES, scope=scope, rows=n_iss,
-                          detail=detail, con=con)
-        con.commit()
+        # 与上面同一事务登记：不可能出现「表写了但没登记」的中间态。
+        # 扫描有失败时**不登记** KEY_ISSUES fresh：结论不完整，旧记录保留并自然过期。
+        recorded = n_failed == 0
+        if recorded:
+            provenance.record(key=provenance.KEY_ISSUES, scope=scope, rows=n_iss,
+                              detail=detail, con=con)
+            con.commit()
+        else:
+            con.commit()
     finally:
         con.close()
 
@@ -262,12 +272,17 @@ def persist(db_path: str, all_issues, stats, scope: str) -> dict:
     print(f'\n已写入: data_issues {n_iss:,} 条（范围={scope}）')
     print(f'扫描台账 audit_scan: {len(scan_rows):,} 只（成功 {n_ok:,} / 失败 {n_failed:,}）')
     if n_failed:
-        print(f'扫描失败 {n_failed:,} 只（status=\'error\'，异常文本见 audit_scan.detail）')
+        print(f'扫描失败 {n_failed:,} 只（status=\'error\'，异常文本见 audit_scan.detail）；'
+              f'这些股票的历史 data_issues 行已保留，未登记 fresh')
     print(f'会排除的采样起始位置: {stats["n_excluded_positions"]:,} 个'
           f'（占已扫行数 {n_rows:,} 的 '
           f'{stats["n_excluded_positions"]/max(n_rows,1)*100:.3f}%）')
-    print(f'provenance 已登记: {provenance.KEY_ISSUES} scope={scope}')
-    return {'n_issues': n_iss, 'scan_ok': n_ok, 'scan_failed': n_failed}
+    if recorded:
+        print(f'provenance 已登记: {provenance.KEY_ISSUES} scope={scope}')
+    else:
+        print(f'✗ 未登记 {provenance.KEY_ISSUES} fresh（扫描失败 {n_failed} 只）')
+    return {'n_issues': n_iss, 'scan_ok': n_ok, 'scan_failed': n_failed,
+            'recorded': recorded}
 
 
 def print_report(all_issues, stats, elapsed):

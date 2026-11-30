@@ -103,7 +103,8 @@ def handle_update(db: DatabaseManager):
     updater = create_updater(db, data_source, enable_backup)
     summary = updater.update_all_stocks(mode, stock_codes)
     if summary and (summary.get('failed') or summary.get('partial_gate')
-                    or summary.get('feature_failed') or summary.get('error')):
+                    or summary.get('feature_failed') or summary.get('selfheal_error')
+                    or summary.get('error')):
         return 1
     return 0
 
@@ -312,12 +313,15 @@ def handle_index_update(db: DatabaseManager):
 
     codes = input("指定指数代码 (留空=默认清单，空格分隔): ").strip()
     full = input("全量重拉（忽略库内进度）？(y/N): ").strip().lower() == 'y'
+    prune = input("清理不在默认清单/本次指定里的指数（--prune）？(y/N): ").strip().lower() == 'y'
 
     argv = ['index_data', '--db', db.db_path]
     if codes:
         argv += ['--codes'] + codes.split()
     if full:
         argv.append('--full')
+    if prune:
+        argv.append('--prune')
 
     from . import index_data
     _run_with_argv(index_data, argv)

@@ -38,6 +38,14 @@
     python -m equinet_data_manager.fetch_status --report               # 只读统计
     python -m equinet_data_manager.fetch_status --verify               # 与库内停牌行对照
 
+## 失败语义
+
+数据照常提交（已抓到的股票不因个别失败而丢弃），但只要有股票拉取失败、或本轮
+负责的股票里 `stock_status` 最大日期落后其 `stock_daily` 最大日期超过
+`TAIL_MAX_LAG_TRADING_DAYS`（1 个交易日），本次就**不登记** `stock_status`
+的 provenance fresh —— 旧记录保留并随时间自然过期，命令以非零码退出。
+尾部覆盖按交易日历往回数，周末与长假不算落后。
+
 ## 分页与增量
 
 baostock 客户端内部每页 2000 行；内部翻页失败时 `next()` 静默返回 False（不抛错），
@@ -94,6 +102,10 @@ PAGE_LIMIT = 2000
 # 翻页硬上限。历史上的股票最多约 6,000 个交易日，200 页（40 万行）远高于真实数据量；
 # 真撞上说明游标没有前进，必须停下而不是无限重查。
 MAX_PAGES = 200
+# 尾部覆盖检查允许的落后交易日数。stock_status 是逐日事实，正常应覆盖到该股
+# stock_daily 的最后一天；行情与状态入库时间有先后，容忍 1 个交易日。
+# 落后超过它说明本轮的状态序列在尾部被截断（例如分页失败），不能登记 fresh。
+TAIL_MAX_LAG_TRADING_DAYS = 1
 
 
 SCHEMA_SQL = """
@@ -240,6 +252,33 @@ def _plan_status_queries(all_codes, have_max, end_date, only_missing: bool = Fal
     return plan, skipped
 
 
+def _status_tail_gaps(con: sqlite3.Connection, codes, calendar) -> list:
+    """检查状态序列尾部是否覆盖到该股行情末端。
+
+    判据是**逐股**比较 `MAX(stock_status.date)` 与 `MAX(stock_daily.date)`：
+    状态最大日期若落后于行情最大日期超过 `TAIL_MAX_LAG_TRADING_DAYS` 个交易日，
+    这只股票的 ST/停牌事实在尾部就是缺失的。只看「整只股票没有任何状态行」
+    会漏掉「有状态但尾部被分页截断」的股票 —— 那正是只补到一半的表现。
+
+    阈值按**该股行情最后一天在交易日历中的位置**往回数，不用自然日：
+    周末与长假不是缺失。返回 `[(code, daily_max, status_max_or_None), ...]`。
+    """
+    pos = {d: i for i, d in enumerate(calendar)}
+    gaps = []
+    for code in codes:
+        dmax = con.execute(
+            'SELECT MAX(date) FROM stock_daily WHERE stock_code=?', (code,)).fetchone()[0]
+        if dmax is None:
+            continue
+        smax = con.execute(
+            'SELECT MAX(date) FROM stock_status WHERE stock_code=?', (code,)).fetchone()[0]
+        i = pos.get(int(dmax))
+        allowed = calendar[max(i - TAIL_MAX_LAG_TRADING_DAYS, 0)] if i is not None else int(dmax)
+        if smax is None or int(smax) < allowed:
+            gaps.append((code, int(dmax), None if smax is None else int(smax)))
+    return gaps
+
+
 def _fetch_chunk(args):
     """子进程：查一小批股票的状态，**只查不写**，把行回传给父进程。
 
@@ -333,7 +372,15 @@ def _fetch_chunk(args):
 
 def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
                  end_date: str = None, only_missing: bool = False,
-                 codes: list = None) -> int:
+                 codes: list = None) -> dict:
+    """拉取并写入逐日状态。
+
+    Returns:
+        {'rows': 写入行数, 'failed': 拉取失败的代码, 'tail_gaps': 尾部落后的股票,
+         'recorded': 本次是否登记了 provenance}。
+        失败或尾部覆盖不完整时**不登记** KEY_STATUS fresh：留旧记录让它自然过期，
+        命令由 main() 以非零码退出；已写入的数据照常提交。
+    """
     if end_date is None:
         end_date = datetime.datetime.now().strftime('%Y-%m-%d')
 
@@ -341,6 +388,8 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
     con = sqlite3.connect(f'file:{db_path.replace(chr(92), "/")}?mode=ro', uri=True)
     all_codes = [r[0] for r in con.execute(
         'SELECT DISTINCT stock_code FROM stock_daily ORDER BY stock_code')]
+    calendar = [r[0] for r in con.execute(
+        'SELECT DISTINCT date FROM stock_daily ORDER BY date')]
     have_max = {}
     if only_missing:
         have_max = dict(con.execute(
@@ -360,7 +409,7 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
 
     if not plan:
         print('没有需要拉取的股票，跳过')
-        return 0
+        return {'rows': 0, 'failed': [], 'tail_gaps': [], 'recorded': False}
 
     # 注意：这里**不能**先 `DELETE FROM stock_status` 再联网拉取。
     # 拉全市场要 30~50 分钟，先清空的话，网络故障或用户 Ctrl-C 都会留下一张空表。
@@ -412,26 +461,44 @@ def fetch_status(db_path: str = DEFAULT_DB, workers: int = MAX_WORKERS,
         n_stock = con.execute('SELECT COUNT(DISTINCT stock_code) FROM stock_status').fetchone()[0]
         n_susp = con.execute('SELECT COUNT(*) FROM stock_status WHERE tradestatus=0').fetchone()[0]
         n_st = con.execute('SELECT COUNT(*) FROM stock_status WHERE is_st=1').fetchone()[0]
-        provenance.record(db_path, key=provenance.KEY_STATUS,
-                          scope=f'{n_stock} 只 / {STATUS_START}~{end_date}',
-                          rows=total_rows,
-                          detail=(f'停牌日 {n_susp}; ST 日 {n_st}; '
-                                  f'完整 {n_complete}; 提前结束 {n_exhausted}; '
-                                  f'失败 {len(all_failed)}'),
-                          con=con)
-        con.commit()
+
+        # 覆盖率检查只针对本轮负责的股票：本轮没碰到的不该改变结论。
+        tail_gaps = _status_tail_gaps(con, [c for c, _ in plan], calendar)
+        recorded = not all_failed and not tail_gaps
+        if recorded:
+            provenance.record(db_path, key=provenance.KEY_STATUS,
+                              scope=f'{n_stock} 只 / {STATUS_START}~{end_date}',
+                              rows=total_rows,
+                              detail=(f'停牌日 {n_susp}; ST 日 {n_st}; '
+                                      f'完整 {n_complete}; 提前结束 {n_exhausted}; '
+                                      f'失败 {len(all_failed)}'),
+                              con=con)
+            con.commit()
+        # 失败时**不登记 fresh**：旧记录保留，让它按 source_max_date 自然过期。
     finally:
         con.close()
 
     print(f'\n耗时 {elapsed/60:.1f} 分钟  写入 {total_rows:,} 行  覆盖 {n_stock:,} 只')
     print(f'  完整覆盖 {n_complete:,} 只 / 提前结束 {n_exhausted:,} 只（数据源无更多行，通常是退市或已无营业日）')
     print(f'  停牌日 {n_susp:,} 行    ST 日 {n_st:,} 行')
+    if tail_gaps:
+        samples = '；'.join(
+            f'{c}: 行情到 {d} / 状态到 {s}' for c, d, s in tail_gaps[:5])
+        print(f'  [!] 尾部覆盖不足 {len(tail_gaps):,} 只（状态最大日期落后行情超过 '
+              f'{TAIL_MAX_LAG_TRADING_DAYS} 个交易日）：{samples}'
+              f'{f"；其余 {len(tail_gaps)-5:,} 只" if len(tail_gaps) > 5 else ""}')
     if all_failed:
-        print(f'  [!] 失败 {len(all_failed):,} 只，示例: {all_failed[:8]}')
+        print(f'  [!] 拉取失败 {len(all_failed):,} 只，示例: {all_failed[:8]}')
         print('      （用 --only-missing 续拉）')
 
-    print(f'provenance 已登记: {provenance.KEY_STATUS}')
-    return total_rows
+    if recorded:
+        print(f'provenance 已登记: {provenance.KEY_STATUS}')
+    else:
+        print(f'✗ 本轮存在失败/尾部缺失（失败 {len(all_failed)} 只，尾部不足 '
+              f'{len(tail_gaps)} 只），**未登记** {provenance.KEY_STATUS} fresh；'
+              '旧记录保留，新鲜度会自然过期')
+    return {'rows': total_rows, 'failed': all_failed,
+            'tail_gaps': tail_gaps, 'recorded': recorded}
 
 
 def report(db_path: str = DEFAULT_DB) -> None:
@@ -488,7 +555,7 @@ def verify(db_path: str = DEFAULT_DB) -> None:
     print('      与门禁「停牌不入库」的口径一致，应清理；否则说明存在另一种数据源噪声。')
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description='逐日 tradestatus / isST 采集')
     ap.add_argument('--db', default=DEFAULT_DB)
     ap.add_argument('--fetch', action='store_true', help='拉取（全量；--only-missing 时续拉）')
@@ -505,8 +572,9 @@ def main():
     db_path = os.path.abspath(args.db)
     if not os.path.exists(db_path):
         print(f'✗ 数据库不存在: {db_path}')
-        sys.exit(1)
+        return 1
 
+    rc = 0
     if args.fetch:
         codes = None
         if args.codes_file:
@@ -514,15 +582,18 @@ def main():
                 raw = f.read().replace(',', ' ').split()
             codes = [c for c in raw if c.isdigit()]
             print(f'从 {args.codes_file} 读入 {len(codes):,} 只股票代码')
-        fetch_status(db_path, workers=args.workers, end_date=args.end_date,
-                     only_missing=args.only_missing, codes=codes)
+        result = fetch_status(db_path, workers=args.workers, end_date=args.end_date,
+                              only_missing=args.only_missing, codes=codes)
+        if result['failed'] or result['tail_gaps']:
+            rc = 1
     if args.report:
         report(db_path)
     if args.verify:
         verify(db_path)
     if not (args.fetch or args.report or args.verify):
         ap.print_help()
+    return rc
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

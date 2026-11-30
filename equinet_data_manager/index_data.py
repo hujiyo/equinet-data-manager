@@ -19,6 +19,18 @@
     python -m equinet_data_manager.index_data --full          # 全量重拉（修补/首次）
     python -m equinet_data_manager.index_data --start 20050104 --full
     python -m equinet_data_manager.index_data --codes sh.000300 sz.399006
+    python -m equinet_data_manager.index_data --prune          # 删除不在清单/本次代码里的指数
+    python -m equinet_data_manager.index_data --full --prune   # 重拉后再清理
+
+## 清理与校验范围
+
+`--full` 只表示「忽略库内进度、从起点重拉」，**不删除**库里其它指数代码：
+它曾经顺带删除不在 `INDEX_REGISTRY ∪ --codes` 的代码，等于本次更新静默丢掉
+自建指数。清理改为显式 `--prune`（与 `--full` 独立、可组合），删除时同步删除
+对应 `index_meta` 行并打印代码与行数。
+
+校验集合同样按请求范围走：非 full 时校验 `requested ∪ (INDEX_REGISTRY ∩ 库内已有)`，
+不会因为库里留着一个过期自建指数就让每轮永远失败；full 才校验清理后库内全部代码。
 """
 
 import argparse
@@ -153,29 +165,49 @@ def validate_indices(db: DatabaseManager, codes) -> tuple:
 
 
 def cleanup_removed_indices(db: DatabaseManager, keep_codes) -> list:
-    """删除不在当前指数代码清单里的 index_daily 行（--full 用）。
+    """删除不在 `keep_codes` 里的指数行情与名称（`--prune` 用）。
 
-    清单来自包内 `INDEX_REGISTRY`（当前 9 只）加上本轮显式 `--codes` 的代码：
-    后者是调用方明确要求入库的，不能刚写进去就被当成「已下架」删掉。
+    清单来自包内 `INDEX_REGISTRY` 加上本轮显式 `--codes` 的代码：后者是调用方
+    明确要求入库的，不能刚写进去就被当成「已下架」删掉。只有名称没有行情的
+    空壳（index_meta 遗留在 index_daily 清空之后）也一并清理。
+
+    返回 `[(code, 行数), ...]`，行数为 0 表示只删了 meta 行。
     """
+    keep = set(keep_codes)
+    existing = set(db.get_index_codes()) | set(db.get_index_names())
     removed = []
-    for code in db.get_index_codes():
-        if code in keep_codes:
-            continue
+    for code in sorted(existing - keep):
         n = db._conn.execute('SELECT COUNT(*) FROM index_daily WHERE index_code=?',
                              (code,)).fetchone()[0]
         db._conn.execute('DELETE FROM index_daily WHERE index_code=?', (code,))
+        db._conn.execute('DELETE FROM index_meta WHERE index_code=?', (code,))
         removed.append((code, n))
     if removed:
         db._conn.commit()
     return removed
 
 
+def _codes_to_validate(db: DatabaseManager, requested, full: bool) -> list:
+    """本轮该校验哪些指数代码。
+
+    非 full：`requested` 加**库内实际存在**的默认清单代码。不能把「库里所有
+    指数代码」都拿来校验：一个过期自建指数会让整轮永远失败，而本轮根本没请求它。
+    full：清理后库内全部代码加 requested —— 全量重拉的语义就是覆盖整张表。
+    """
+    existing = set(db.get_index_codes())
+    registry = {c for c, _ in INDEX_REGISTRY}
+    if full:
+        return sorted(existing | set(requested))
+    return sorted(set(requested) | (registry & existing))
+
+
 def update_indices(db: DatabaseManager, codes=None, start: str = None,
-                   full: bool = False, backup: bool = False) -> dict:
-    """增量（或全量）更新指数行情，返回 {ok, failed, rows, problems}。
+                   full: bool = False, prune: bool = False,
+                   backup: bool = False) -> dict:
+    """增量（或全量）更新指数行情，返回 {ok, failed, rows, problems, pruned}。
 
     `full` 从 `start`（默认 DEFAULT_START）重拉；否则从库里每只指数的最新日 +1 起拉。
+    `prune` 独立生效：删除不在 `INDEX_REGISTRY ∪ --codes` 里的代码（同步删 meta）。
     `ok` 是**逐只校验通过**的只数，不是「拉到数据」的只数；`problems` 是缺失/过期明细。
     """
     import baostock as bs
@@ -230,19 +262,21 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
     if any(db.gate_stats.values()):
         db.report_gate_stats()
 
-    if full:
+    pruned = []
+    if prune:
         keep = {c for c, _ in INDEX_REGISTRY} | set(requested)
-        removed = cleanup_removed_indices(db, keep)
-        if removed:
-            n = sum(r[1] for r in removed)
-            print(f'[清理] --full：删除 {len(removed)} 个已下架指数代码的 {n:,} 行'
-                  f'（{", ".join(c for c, _ in removed)}）')
+        pruned = cleanup_removed_indices(db, keep)
+        if pruned:
+            total_rows = sum(r[1] for r in pruned)
+            print(f'[清理] --prune：删除 {len(pruned)} 个不在清单/本次代码里的指数'
+                  f'（{total_rows:,} 行）并同步删除 index_meta：'
+                  + '、'.join(f'{c}({cnt}行)' for c, cnt in pruned))
         else:
-            print('[清理] --full：库里没有不在当前清单内的指数代码')
+            print('[清理] --prune：库里没有不在清单/本次代码里的指数代码')
 
-    # 校验「清理后仍保留的代码」：库里所有指数行 + 本轮请求的代码。
-    # 只校验 requested 会让 --full --codes 保留下的其它过期指数白白绿灯。
-    validate_codes = sorted(set(db.get_index_codes()) | set(requested))
+    # 校验范围：非 full 只校验本轮请求 + 库内实际存在的默认清单代码；
+    # full 校验清理后库内全部代码（没有 --prune 就包含所有遗留代码）。
+    validate_codes = _codes_to_validate(db, requested, full)
     ok, problems = validate_indices(db, validate_codes)
     if problems:
         print(f'[校验] 缺失或过期 {len(problems)} 只：')
@@ -264,7 +298,8 @@ def update_indices(db: DatabaseManager, codes=None, start: str = None,
         print(f'[provenance] 未登记 {provenance.KEY_INDEX}：'
               f'ok={ok} 只 / 缺失或过期 {len(problems)} 只'
               f' / 拉取失败 {len(failed)} 只')
-    return {'ok': ok, 'failed': failed, 'rows': rows_written, 'problems': problems}
+    return {'ok': ok, 'failed': failed, 'rows': rows_written,
+            'problems': problems, 'pruned': pruned}
 
 
 def main(argv=None):
@@ -275,15 +310,20 @@ def main(argv=None):
                         help='指数代码（baostock 形式，如 sh.000001）；缺省为默认清单')
     parser.add_argument('--start', default=None,
                         help=f'全量起点 YYYY-MM-DD（默认 {DEFAULT_START}）')
-    parser.add_argument('--full', action='store_true', help='忽略库内进度，从起点重拉')
+    parser.add_argument('--full', action='store_true',
+                        help='忽略库内进度，从起点重拉（不删除其它代码）')
+    parser.add_argument('--prune', action='store_true',
+                        help='删除不在 INDEX_REGISTRY ∪ --codes 里的 index_daily 并同步删除 index_meta')
     parser.add_argument('--backup', action='store_true', help='更新前备份数据库（库有 6GB，默认不做）')
     args = parser.parse_args(argv)
 
     with DatabaseManager(args.db) as db:
         result = update_indices(db, codes=args.codes, start=args.start,
-                                full=args.full, backup=args.backup)
+                                full=args.full, prune=args.prune, backup=args.backup)
 
     print(f'完成：通过逐只校验 {result["ok"]} 只指数，写入 {result["rows"]} 行')
+    if result['pruned']:
+        print(f'清理：删除 {len(result["pruned"])} 个代码')
     if result['failed']:
         print(f'失败：{", ".join(result["failed"])}')
     if result['problems']:

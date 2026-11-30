@@ -34,6 +34,8 @@
 - `stock_daily` 新增列：`adj_factor` + `open_adj/high_adj/low_adj/close_adj/vwap_adj`
   - vwap 必须一并换算：`vwap = amount/volume` 用的是**不复权**的 amount/volume，
     而 close 是后复权价 → 不换算会让 `(vwap - close)/close` 特征彻底失准
+- 物化完成后登记 `data_meta` 的 `KEY_ADJUST`，`rows` = 本次实际 UPDATE 影响的数据行数
+  （不是语句条数）。上游依赖检查用这份血缘判断 KEY_FEATURES 是否在物化之后生成。
 
 用法：
     python -m equinet_data_manager.adjust_factor --fetch --materialize   # 完整流程
@@ -61,6 +63,7 @@ from multiprocessing import Pool
 
 from .contract import DEFAULT_DB, MAX_WORKERS
 from .fetch_status import _collect_pages, _date_key, _int_to_date, _next_date
+from . import provenance
 
 FACTOR_START = '1990-01-01'      # 必须早于所有股票的首次除权
 ADJ_COLS = ('open_adj', 'high_adj', 'low_adj', 'close_adj', 'vwap_adj')
@@ -361,13 +364,19 @@ def load_spans(con, stock_code):
     return spans
 
 
-def materialize(db_path, only_codes=None):
-    """按因子区间填充 adj_factor 与 5 个复权价列"""
+def materialize(db_path, only_codes=None) -> int:
+    """按因子区间填充 adj_factor 与 5 个复权价列，并登记 KEY_ADJUST 血缘。
+
+    `rows` 口径是**本次实际被 UPDATE 影响的数据行数**（用连接级
+    `total_changes` 差值累计），不是 UPDATE 语句条数：一次物化可能只发几十条
+    语句，却覆盖数千万行。返回这个行数。
+    """
     ensure_adj_columns(db_path)
     con = sqlite3.connect(db_path)
     # 只在本连接内放宽持久化保证以加速批量 UPDATE；
     # 不动 journal_mode（它是持久化到 DB header 的，改了会影响其他连接）
     con.execute('PRAGMA synchronous = OFF')
+    changes_before = con.total_changes
 
     codes = only_codes or [r[0] for r in con.execute(
         'SELECT DISTINCT stock_code FROM stock_daily ORDER BY stock_code')]
@@ -399,11 +408,22 @@ def materialize(db_path, only_codes=None):
                   f'语句 {total_stmt:,}  耗时 {time.time()-t0:.0f}s')
     con.commit()
 
+    affected = int(con.total_changes - changes_before)
     n_null = con.execute('SELECT COUNT(*) FROM stock_daily WHERE adj_factor IS NULL').fetchone()[0]
+
+    # 上游依赖检查（selfcheck 的 KEY_FEATURES 上游）靠这条登记：全库/指定股票物化后
+    # 如果没有 KEY_ADJUST，KEY_FEATURES 会报「上游从未登记」。rows 记实际影响行数。
+    scope = (f'{len(codes)}只（指定股票）' if only_codes else f'全库 {len(codes)}只')
+    provenance.record(key=provenance.KEY_ADJUST, scope=scope, rows=affected,
+                      detail=(f'UPDATE 语句 {total_stmt} 条；影响 {affected} 行；'
+                              f'股票 {len(codes)} 只；adj_factor NULL {n_null} 行'),
+                      con=con)
+    con.commit()
     con.close()
-    print(f'\n完成: {total_stmt:,} 条 UPDATE, 耗时 {time.time()-t0:.0f}s')
+    print(f'\n完成: {total_stmt:,} 条 UPDATE（影响 {affected:,} 行）, 耗时 {time.time()-t0:.0f}s')
     print(f'adj_factor 仍为 NULL 的行: {n_null:,}')
-    return total_stmt
+    print(f'provenance 已登记: {provenance.KEY_ADJUST} rows={affected:,} 行')
+    return affected
 
 
 # ==================== 验证 ====================

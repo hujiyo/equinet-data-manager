@@ -108,6 +108,8 @@ class StockDataUpdater:
         self._feature_failed = set()
         # 本轮遇到 FeatureBasisMissing 的股票；用于汇总 feature_pending。
         self._feature_pending = set()
+        # 自愈（拉因子/物化或补算特征）失败的错误文本；进入 summary 与退出码。
+        self._selfheal_error = None
 
     def login(self) -> bool:
         try:
@@ -366,6 +368,7 @@ class StockDataUpdater:
         「数据更新完还得记得手动跑一次 adjust_factor」原来只是一段文档叮嘱，
         而且那条运维流水线里还漏了它。这里把它变成更新流程自身的一步：
         漏了就自己补，补不上就显式报错——不再有「静默地用不复权价算特征」这条路。
+        失败会写进 `_feature_failed` 与 `_selfheal_error`，由 summary 与退出码反映。
         """
         codes = sorted(set(_pending_basis))
         if not codes:
@@ -381,6 +384,8 @@ class StockDataUpdater:
             print(f'[!] 自愈失败（复权物化）：{e}')
             print(f'[!] 以下股票的特征仍按旧口径，需人工处理：{codes[:10]}'
                   f'{" ..." if len(codes) > 10 else ""}')
+            self._feature_failed.update(codes)
+            self._selfheal_error = f'复权自愈失败：{e}'
             return
 
         failed = []
@@ -394,14 +399,15 @@ class StockDataUpdater:
             # 有失败就**不登记** KEY_FEATURES 的新鲜度 —— 血缘必须与实际一致：
             # 登记了 fresh 但特征其实没算全，selfcheck 的新鲜度检查就永远绿灯，
             # 「失败残留」从此不可见。留它过期，让训练前自检把这件事顶出来。
+            self._feature_failed.update(code for code, _ in failed)
+            self._selfheal_error = f'{len(failed)} 只自愈后重算特征失败'
         else:
             print(f'✓ {len(codes)} 只已补齐复权列并重算特征')
 
+        # KEY_ADJUST 的登记由 adjust_factor.materialize 自己完成（rows=实际 UPDATE
+        # 影响的行数）；这里再登记一次会用「该股全部行情行数」覆盖掉那个口径。
         rows = _count_daily_rows(self.db.db_path, codes)
         detail = f'stocks={len(codes)}只'
-        provenance.record(self.db.db_path, key=provenance.KEY_ADJUST,
-                          scope=f'{len(codes)}只（更新流程内自愈）', rows=rows,
-                          detail=detail)
         # 本轮有重算失败或其它特征计算失败（_feature_failed）时都不登记 KEY_FEATURES：
         # 特征没算全却给 fresh 会让 selfcheck 误报绿灯。
         if not failed and not self._feature_failed:
@@ -432,6 +438,10 @@ class StockDataUpdater:
 
         self._feature_pending = set()
         self._feature_failed = set()
+        self._selfheal_error = None
+        # 模块级 _pending_basis 跨轮共享；每轮从空开始，避免同一进程里的上一轮
+        # 股票在本轮再被补一遍。
+        _pending_basis.clear()
 
         # 检查是否有未完成的进度
         progress = _load_progress()
@@ -481,6 +491,12 @@ class StockDataUpdater:
                 all_stocks = self.get_all_a_shares()
                 codes_to_update = [code for code, _ in all_stocks]
                 print(f"获取到 {len(codes_to_update)} 只股票")
+                if not codes_to_update:
+                    # 无股票可拉不是「已完成」：数据源取列表失败时这里返回空，
+                    # 继续跑会把空轮次登记成成功。
+                    print("✗ 全量模式股票列表为空（数据源未返回任何 A 股），本轮中止")
+                    summary['error'] = 'empty_stock_list'
+                    return summary
             else:
                 codes_to_update = self.db.get_pool_stocks(pool_type)
                 print(f"\n增量更新模式：更新 {len(codes_to_update)} 只已有股票 (pool={pool_type})")
@@ -529,6 +545,7 @@ class StockDataUpdater:
                     'feature_failed_stocks': sorted(self._feature_failed),
                     'failed_stocks': list(failed_stocks),
                     'partial_stocks': list(partial_stocks),
+                    'selfheal_error': self._selfheal_error,
                     'error': error,
                 })
                 return summary
@@ -610,8 +627,18 @@ class StockDataUpdater:
             # 登记 ingestion 血缘：后续 adjust/features/audit 的新鲜度都以它为基准。
             # total == 0 时**不登记** —— 那通常意味着数据源取股票列表失败
             # （get_all_a_shares 异常时静默返回 []），把它记成 fresh 会让 selfcheck 误报绿灯。
+            # 本轮有失败（failed / partial_gate / feature_failed / 自愈失败）时同样不登记：
+            # 失败残留配上 fresh 血缘，selfcheck 就再也看不见它。
+            has_failure = (bool(failed_stocks) or counts['partial_gate']
+                           or bool(self._feature_failed) or bool(self._selfheal_error))
             if total == 0:
                 print("⚠ 本轮没有可更新的股票（数据源返回空列表？），不登记 ingestion 血缘")
+            elif has_failure:
+                print(f"✗ 本轮存在失败（failed={len(failed_stocks)} "
+                      f"partial_gate={counts['partial_gate']} "
+                      f"feature_failed={len(self._feature_failed)}"
+                      f"{' 自愈失败' if self._selfheal_error else ''}），"
+                      f"**不登记** {provenance.KEY_INGEST} fresh；旧记录保留并自然过期")
             else:
                 provenance.record(self.db.db_path, key=provenance.KEY_INGEST,
                                   scope=f'mode={mode} pool={pool_type}',
@@ -633,6 +660,8 @@ class StockDataUpdater:
             print(f"实际写入：{rows_written_total} 行")
             print(f"待补复权列(feature_pending)：{len(self._feature_pending)} 只")
             print(f"特征计算失败(feature_failed)：{len(self._feature_failed)} 只")
+            if self._selfheal_error:
+                print(f"复权/特征自愈失败：{self._selfheal_error}")
 
             _print_stock_list('失败的股票：', failed_stocks)
             _print_stock_list('门禁截断需 check.py 修复的股票：', partial_stocks)

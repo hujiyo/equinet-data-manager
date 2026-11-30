@@ -54,7 +54,7 @@ equinet-data-manager/
 pip install -r requirements.txt      # 或 pip install -e . （把 [fetch] 一起装上）
 
 python -m equinet_data_manager            # 交互式菜单（更新 / 筛选 / 质检 / 审计 / PIT / 自检）
-python -m equinet_data_manager.index_data # 大盘指数（增量补齐；--full 全量重拉）
+python -m equinet_data_manager.index_data # 大盘指数（增量补齐；--full 全量重拉；--prune 清理不在清单/本次代码里的指数）
 python -m equinet_data_manager.audit --write --pool pit
 python -m equinet_data_manager.selfcheck --fast
 ```
@@ -87,7 +87,10 @@ python -m equinet_data_manager.selfcheck --fast
 - 只从 baostock 取，与个股源 `settings.DATA_SOURCE` 解耦；默认清单 9 只宽基
   （上证指数、上证50、沪深300、中证500、中证1000、深证成指、深证100、中小100、创业板指），
   `--codes` 可加任意 baostock 指数。baostock 没有科创板指数（科创50 查不到历史）。
-- 默认起点 2010-01-01（与个股库对齐），`--start` 可追更早。
+- 默认起点 2010-01-01（与个股库对齐），`--start` 可追更早。`--full` 只从起点重拉，
+  不删除其它代码；清理是显式 `--prune`（删除不在 `INDEX_REGISTRY ∪ --codes` 的行情，
+  并同步删除 `index_meta`）。非 full 校验本轮请求 + 库内实际存在的默认清单代码，
+  full 才校验清理后库内全部代码。
 - 写入门禁用 `quality.INDEX_HARD_RULES`：只查「非有限数 + 点位自洽」，
   点位自洽带 2e-4 相对容差（指数是聚合后舍入，末位级矛盾不算错，见 `INDEX_OHLC_TOL`）；
   个股的停牌 / vwap / 零成交规则不适用于指数。
