@@ -24,6 +24,7 @@
 | 采样几何（几天算一个样本、标签落在哪） | `SAMPLING` |
 | 样本矩阵的列语义（第几列是什么） | `SAMPLE_COLUMNS` / `CLOSE_IDX` / `CLOSE_RAW_IDX` |
 | 污染半径（一个脏数据日污染哪些样本） | `SAMPLING.excluded_starts()` |
+| 决策任务几何（槽位数、持仓上限、决策污染半径） | `DEAL_SAMPLING` |
 | 股票池口径（训练与审计必须是同一个池） | `CURRENT_POOL` / `pool_join_sql()` / `load_stock_codes()` |
 | 股票池准入口径（市值区间 / 代码前缀） | `MARKET_CAP_MIN` / `MARKET_CAP_MAX` / `VALID_STOCK_PREFIXES` |
 | 特征计算基准 | `FEATURE_PRICE_COL` |
@@ -47,7 +48,7 @@ from typing import List, Optional
 from .paths import DB_PATH as DEFAULT_DB
 
 __all__ = [
-    'SAMPLING', 'Sampling',
+    'SAMPLING', 'Sampling', 'DEAL_SAMPLING', 'DealSampling',
     'SAMPLE_COLUMNS', 'SAMPLE_SOURCE', 'SAMPLE_SELECT_SQL', 'CLOSE_IDX', 'CLOSE_RAW_IDX',
     'MODEL_INPUT_DIM', 'FEATURE_PRICE_COL', 'FEATURE_FALLBACK_IS_ERROR',
     'MAX_WORKERS', 'DEFAULT_DB',
@@ -118,6 +119,71 @@ class Sampling:
 
 
 SAMPLING = Sampling()
+
+
+# ==================== 决策任务的采样几何 ====================
+#
+# 决策任务与监督任务读同一份行情库，但「一次决策」的几何不同：
+#   * 上下文是固定 **槽位** 数，不是交易日数：每个槽一个 token，交易日是 day token，
+#     买入/卖出各额外占一个事件 token，因此窗口里真实行情天数会少于此值。
+#   * 没有标签窗口。动作在决策日 t 的 **次日开盘** 执行，收益按开盘到开盘结算。
+#   * 持仓有上限：超过 max_hold_days 强制平仓，所以一次决策最远读到
+#     t + max_hold_days + 1 的开盘价（最后一个持仓日的结算价）。
+#
+# 与 SAMPLING 完全独立：监督任务的 CONTEXT_LENGTH / 污染半径 / 启动断言
+# 都只认 SAMPLING，本类新增字段不会改变它们。
+
+@dataclass(frozen=True)
+class DealSampling:
+    """一次「决策」的定义。
+
+    决策日 t（信息只到 t 收盘）：
+        输入 = 槽位序列，覆盖 [t - (context_length - 1) * ...] 的行情与事件 token
+        执行 = t+1 开盘
+        结算 = t+1 ~ t+max_hold_days+1 的开盘价序列
+    实现上以「决策日索引」表达，与监督任务的样本起始索引 s 不同。
+    """
+
+    context_length: int = 64
+    max_hold_days: int = 10
+
+    @property
+    def settlement_span(self) -> int:
+        """从决策日 t 往后读多少天行情（执行日 + 持仓期最后一天的结算价）"""
+        return self.max_hold_days + 1
+
+    @property
+    def contaminate_left(self) -> int:
+        """脏数据日 p 污染的最早决策日：t = p - settlement_span"""
+        return self.settlement_span
+
+    @property
+    def contaminate_right(self) -> int:
+        """脏数据日 p 污染的最晚决策日：t = p + context_length - 1"""
+        return self.context_length - 1
+
+    @property
+    def contaminate_t_span(self) -> int:
+        """单个脏数据日会污染的「决策日」位置总数"""
+        return self.contaminate_left + self.contaminate_right + 1
+
+    def excluded_decisions(self, p: int, series_len: int) -> tuple:
+        """脏数据日在该股序列中的位次为 p 时，被污染的**决策日索引**闭区间。
+
+        推导（序号空间，与日期无关）：
+            输入被污染  <=>  t-C+1 <= p <= t       -> t ∈ [p, p+C-1]
+            执行/结算被污染 <=> t+1 <= p <= t+R     -> t ∈ [p-R, p-1]
+            （R = settlement_span = max_hold_days + 1）
+            合并        -> t ∈ [p-R, p+C-1]
+
+        返回 (lo, hi)，已对 [0, series_len-1] 做裁剪；hi < lo 表示无需排除。
+        """
+        lo = p - self.settlement_span
+        hi = p + self.context_length - 1
+        return max(lo, 0), min(hi, series_len - 1)
+
+
+DEAL_SAMPLING = DealSampling()
 
 
 # ==================== 样本矩阵的列语义 ====================

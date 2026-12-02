@@ -103,5 +103,7 @@ python -m equinet_data_manager.selfcheck --fast
 - 训练启动前调用 `equinet_data_manager.selfcheck.prerequisites()`，校验审计范围=训练池、
   派生状态未过期、契约列在库里真实存在；`STRICT_SELFCHECK=True` 时有 error 直接中止训练。
 - 训练侧对库**只读**，写入只发生在本仓库。
+- `DEAL_SAMPLING`：决策任务（上下文槽位数、持仓上限、决策污染半径）的几何。
+  与监督任务的 `SAMPLING` 相互独立，改它不影响监督链路。
 - `index_daily` / `index_meta` 对下游是公开只读数据：任何项目要大盘基准直接查这两张表，
   取数代码不必再各自维护指数抓取。
